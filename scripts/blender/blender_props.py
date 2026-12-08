@@ -58,7 +58,7 @@ def add_vehicle_signal_head(name: str, position: tuple, heading_deg: float, hous
 
 def add_traffic_signal_pole(name: str, position: tuple, head_facing_deg: float, pole_mat, housing_mat,
                             arm_heading_deg: float, arm_length_m: float):
-    """A signal pole (src/osm_world.py:_Reader.signals): with `arm_length_m` a mast arm out along
+    """A signal pole (src/osm_world.py:Reader.signals): with `arm_length_m` a mast arm out along
     `arm_heading_deg` - square to the leg it serves, so not opposite the head - and the vehicle
     head at its end facing `head_facing_deg`; with none (`support=pole`) the head on the pole."""
     x, y = position

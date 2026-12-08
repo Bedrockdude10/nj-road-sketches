@@ -69,6 +69,18 @@ url = "https://nacto.org/publication/urban-bikeway-design-guide/"
 title = "OpenStreetMap wiki"
 url = "https://wiki.openstreetmap.org/"
 
+[source.fhwa_hrt_14_020]
+title = "FHWA-HRT-14-020, Factors Influencing Operating Speeds and Safety on Rural and Suburban Roads, ch. 5: optical speed bars (2015)"
+url = "https://www.fhwa.dot.gov/publications/research/safety/15030/005.cfm"
+
+[source.nacto_usdg]
+title = "NACTO Urban Street Design Guide, corner radii"
+url = "https://nacto.org/publication/urban-street-design-guide/intersection-design-elements/corner-radii/"
+
+[source.toronto_truck_apron]
+title = "City of Toronto, Truck Apron Guidelines (2021), a supplement to its Curb Radii Design Guideline"
+url = "https://www.toronto.ca/wp-content/uploads/2021/07/9817-ecs-specs-roaddg-truck-aprons-guidelines-Jan2021.pdf"
+
 # --- the carriageway where OSM gives no width ---------------------------------------------------
 
 [figure.lane.width]
@@ -124,6 +136,62 @@ unit = "m"
 status = "modelled"
 note = "one `building:levels`"
 
+# --- speed reduction markings (optical speed bars) ----------------------------------------------
+
+[figure.speed_bar.length]
+value = 18
+unit = "in"
+status = "verified"
+source = "fhwa_hrt_14_020"
+at = "Overview: 18-inch-long, 12-inch-wide white transverse markings on both sides of the lane"
+note = "a bar across the lane, in from each of the lane's edges (`traffic_calming=markings` at a speed drop; MUTCD 2009 3B.22)"
+
+[figure.speed_bar.width]
+value = 12
+unit = "in"
+status = "verified"
+source = "fhwa_hrt_14_020"
+at = "Overview"
+note = "a bar along the lane"
+
+[figure.speed_bar.upstream_headway]
+value = 1.0
+unit = "s"
+status = "verified"
+source = "fhwa_hrt_14_020"
+at = "Design: the upstream set at 1-s headway"
+note = "the first set's spacing, at the approach's speed: the posted `maxspeed` before the drop stands in for the 85th percentile the design uses (project convention)"
+
+[figure.speed_bar.downstream_headway]
+value = 0.6
+unit = "s"
+status = "verified"
+source = "fhwa_hrt_14_020"
+at = "Design: the downstream set at 0.6-s headway"
+note = "the last set's spacing, ending where `maxspeed` drops (project convention)"
+
+[figure.speed_bar.headway_step]
+value = 0.1
+unit = "s"
+status = "verified"
+source = "fhwa_hrt_14_020"
+at = "Design: the transition at 0.9-, 0.8-, 0.7- and 0.6-s headway"
+note = "each transition bar's headway less than the one before, from the upstream set's to the downstream set's"
+
+[figure.speed_bar.set_bars]
+value = 4
+unit = "1"
+status = "verified"
+source = "fhwa_hrt_14_020"
+at = "Design: four bars each in the downstream and upstream patterns"
+
+[figure.speed_bar.rounding]
+value = 5
+unit = "ft"
+status = "verified"
+source = "fhwa_hrt_14_020"
+at = "Design: all spacing calculations were rounded to the next 5 ft"
+
 # --- kerbs --------------------------------------------------------------------------------------
 
 [figure.kerb.raised]
@@ -139,6 +207,20 @@ unit = "in"
 status = "as_cited"
 source = "njdot_rdm"
 note = "`kerb=rolled`: a mountable kerb's overall height, at most"
+
+[figure.kerb.apron]
+value = 75
+unit = "mm"
+status = "as_cited"
+source = "toronto_truck_apron"
+note = "`kerb=apron`: a truck apron's semi-mountable kerb, and the apron's top (`area:highway=apron`) above the road (from a search summary of the guideline)"
+
+[figure.apron.car_radius]
+value = 15
+unit = "ft"
+status = "as_cited"
+source = "nacto_usdg"
+note = "the turn a car is held to at a truck apron: an arc this radius on the travel lanes' edges (src/turning.py) is left to traffic and the corner outside it is the apron. NACTO: standard curb radii are 10-15 ft, and an actual radius over 15 ft should be the exception (from a search summary; the page refuses automated reads)"
 
 [figure.kerb.lowered]
 value = 1.5
@@ -742,25 +824,38 @@ figures = ["parking.lane_depth", "stall.width", "stall.length", "stall.diagonal_
 [tag."shoulder:<side>"]
 wiki = "Key:shoulder"
 convention = "wiki"
-means = "a shoulder at that edge, :width wide"
+means = "a shoulder at that edge, :width wide; read before the bare key"
+figures = ["default_width.shoulder"]
+
+[tag.shoulder]
+wiki = "Key:shoulder"
+convention = "wiki"
+means = "both | left | right | no, the wiki's common form; a generic yes on a oneway is the right of traffic (the wiki's rule), on a two-way way both sides (the wiki is silent: our reading); shoulder:width for any side with no :<side>:width"
+absent = "no shoulder"
 figures = ["default_width.shoulder"]
 
 [tag."shoulder:<side>:markings"]
 convention = "project"
-means = "hatched: the shoulder hatched from its inner line out to its street's edge as built; OSM has no tag for hatching along a way. no: unmarked, no edge line (a corner's no-standing zone a curb extension marks); absent: not hatched, its lane edge dotted (a driveway opening)"
+means = "hatched: the shoulder hatched from its inner line out to its street's edge as built, its outline the edge line; OSM has no tag for hatching along a way. no: no edge line (a corner's no-standing zone a curb extension marks); dotted: dotted edge line (a driveway opening); absent: solid edge line along the shoulder's inner line"
 figures = ["hatch.angle", "hatch.spacing", "hatch.stroke_width", "hatch.stroke_width_wide"]
 
 [tag."area:highway"]
 wiki = "Key:area:highway"
 convention = "wiki"
-means = "the street's surface as built; prohibited: painted hatching, not a surface"
+means = "the street's surface as built; prohibited: painted hatching, not a surface; apron (taginfo: in use, 117 ways in 2026-12; not on the wiki's page): a truck apron's surface - concrete, kerb.apron above the road, no paint on it, not the street's pavement"
 absent = "half the way's width either side of it"
 
 [tag.road_marking]
 wiki = "Key:road_marking"
 convention = "wiki"
-means = "stop_line: a bar along the mapped way; restriction: a hatched area in its colour, or with pattern=solid filled in its colour (tan: a painted curb extension) and edged white"
+means = "stop_line: drawn across the lanes of its approach that it covers (else the lane its middle is nearest), lane edge to lane edge, square to the way at its mapped station; a traced bar's length is not where its lanes end; the centre and lane lines beside the lanes it stops end at it (a line between two lanes at the bar nearer the junction), edge lines run on; restriction: a hatched area in its colour, or with pattern=solid filled in its colour (tan: a painted curb extension) and edged white"
 figures = ["stop_line.width", "hatch.angle", "hatch.spacing", "hatch.stroke_width", "hatch.stroke_width_wide"]
+
+[tag.traffic_calming]
+wiki = "Tag:traffic_calming=markings"
+convention = "wiki"
+means = "markings (wiki: non-physical markings on a stretch of road that slow traffic): where the stretch ends at a drop in `maxspeed`, drawn as optical speed bars (MUTCD 2009 3B.22; FHWA-HRT-14-020) - two on each lane heading for the drop, one in from each of the lane's edges, the last at the stretch's end facing the drop (which may lie further on, past unmarked street at the stretch's speed - a proposal ends the stretch where its approach enters a junction, so no bar is in it) and the rest back from it at the headways at the stretch's posted speed, as far as the stretch runs. Which markings it is the tag does not say; reading it as speed bars at a speed drop is a project convention (taginfo also has traffic_calming=optical_speed_bars, 5 uses, no wiki page). Elsewhere it is not drawn"
+figures = ["speed_bar.length", "speed_bar.width", "speed_bar.upstream_headway", "speed_bar.downstream_headway", "speed_bar.headway_step", "speed_bar.set_bars", "speed_bar.rounding"]
 
 [tag.median]
 convention = "project"
@@ -781,8 +876,8 @@ means = "a curb extension on that kerb; a proposal paints it, one per corner, th
 [tag.kerb]
 wiki = "Key:kerb"
 convention = "wiki"
-means = "the kerb's type; its height where kerb:height is absent"
-figures = ["kerb.raised", "kerb.rolled", "kerb.lowered", "kerb.ramp", "kerb.flush", "kerb.top_width"]
+means = "the kerb's type; its height where kerb:height is absent; apron (wiki: a truck apron's kerb) kerb.apron high"
+figures = ["kerb.raised", "kerb.rolled", "kerb.apron", "kerb.lowered", "kerb.ramp", "kerb.flush", "kerb.top_width"]
 
 [tag.tactile_paving]
 wiki = "Key:tactile_paving"

@@ -12,7 +12,7 @@ from typing import Any
 
 PATH = Path(__file__).resolve().parents[1] / "standards.toml"
 STATUSES = ("verified", "as_cited", "local", "modelled", "numerical")
-TO_SI = {"m": 1.0, "ft": 0.3048, "in": 0.0254, "deg": 1.0, "mph": 1.0, "1": 1.0}
+TO_SI = {"m": 1.0, "ft": 0.3048, "in": 0.0254, "mm": 0.001, "deg": 1.0, "mph": 1.0, "s": 1.0, "1": 1.0}
 _FIELDS = {"value", "unit", "status", "source", "at", "note", "open"}
 
 

@@ -21,6 +21,7 @@ in the same change. And when something looks wrong, look for the second copy fir
 
 | you need | it is | in |
 |---|---|---|
+| which street a way is part of: its name, else its ref | `street_of` (`street_key` where even an unnamed street needs a key) | `src/osm_world.py` |
 | a sided key: `<key>:<side>`, else `<key>:both` | `sided(tags, key, side, rest)` | `src/osm_world.py` |
 | a side's cycleway, with the bare key | `cycleway`, `has_cycleway` | `src/osm_world.py` |
 | a oneway, either direction | `is_oneway` | `src/osm_world.py` |

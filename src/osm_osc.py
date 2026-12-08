@@ -21,8 +21,9 @@ dead end. Two relationships OSM does not record are read off its geometry, each 
   - the street as built: `area:highway` polygons named like the street, each cross-section out to
     its own kerbs - the kerb line carried straight across each gap in it and straight on past its
     ends - and to half its block's width from the way on a side with no kerb at all; and each
-    junction's area, the face around its node enclosed by the mapped kerbs and each leg's first
-    cross-section that meets its own kerbs. This is the concrete; the paint stays on it.
+    junction's area, inside its legs' mouths out to the mapped kerbs (to its legs' areas at a
+    corner with none), with each corner's fillet out to its curved kerb (_junction_face). This
+    is the concrete; the paint stays on it.
   - where lane markings are not painted - centre line or lane lines: the way split and the stretch tagged
     `lane_markings=no`. Across every marked crossing, its width; and on each leg of each junction,
     from the junction node out to the further of where the junction ends (_mouths: its crosswalk's
@@ -49,7 +50,7 @@ over every street way in the world, every rule a vector operation over all of th
     fits, then the rest to the edge a hatched shoulder (`shoulder:<side>=yes`, its `:width`, and
     `shoulder:<side>:markings=hatched`, a project convention), which the reader hatches out to
     the kerb as built. `width:lanes` is what lays the parking against the lane - see
-    src/osm_world.py:_Reader.cross_section. Each parked piece is marked in as many STALL_LENGTH_M
+    src/osm_world.py:Reader.cross_section. Each parked piece is marked in as many STALL_LENGTH_M
     stalls as fit (`parking:<side>:capacity`); where traffic crosses a parked kerb - a
     `kerb=lowered` kerb, or a driveway or parking aisle leaving from it - the way is split and that piece is not parked, nor is one
     too short for a stall.
@@ -59,8 +60,9 @@ over every street way in the world, every rule a vector operation over all of th
     place a street is named) its track tags, on its compass kerb: a two-way protected track, TRACK_FT
     (CONSTRAINED_TRACK_FT where only that fits; the road diet alone where neither does), a
     BUFFER_FT buffer with flex posts, both lanes still LANE_FT, all the spare to the other kerb,
-    and a 0 ft hatched shoulder outside the track. Where traffic crosses the track the way is
-    split and that piece tagged with no posts and dotted green
+    and no shoulder outside the track (`shoulder:<side>=no`): it runs to the kerb as built. Where
+    traffic crosses the track - at a driveway, or where a corner's right turn does
+    (_turned_across) - the way is split and that piece tagged with no posts and dotted green
     (`cycleway:<side>:crossing:markings=dashes`, a project convention: OSM has no tag for
     skip-paint). The track runs to each junction's crosswalk, and across the junction it is a
     `highway=cycleway` + `cycleway=crossing` way (wiki Tag:cycleway=crossing), straight from its
@@ -96,7 +98,7 @@ import itertools
 import math
 import tomllib
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import numpy as np
@@ -108,9 +110,12 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 
 from src.osm_world import (BOLLARD_SPACING_M, PROHIBITIONS, FT_TO_M, Leg, LocalFrame,
-                           SEAM_M, STATION_STEP_M, TANGENT_M, Stations, StreetGraph, carriageway_width_m,
-                           crossing_markings, ease, has_centre_line, has_lane_lines, heading, is_corner, is_street,
-                           kerb_section, lane_count, lane_widths, line_parts, meets, read, rides_along, sided, street_key,
+                           SEAM_M, STATION_STEP_M, TANGENT_M, Stations, StreetGraph, _mph,
+                           speed_bar_offsets,
+                           carriageway_width_m,
+                           crossing_markings, cycleway, ease, has_centre_line, has_lane_lines, heading, is_corner, is_street,
+                           kerb_section, lane_count, lane_widths, line_parts, meets, read, rides_along, shoulder,
+                           shoulder_width, sided, street_key, street_of,
                            tagged_width, tangent, taper_rate, vertex_stations, width_m, width_or_default)
 from src.sources.osm_change import PROPOSALS_DIR, NewNode, OsmChange, WayChange, write_change
 from src.sources.osm_context import PAINT_LAYERS, SNAPSHOT_AREAS, fetch_borough_osm, osm_layers
@@ -149,9 +154,27 @@ TURN_BOX_NOTE = ("Proposal: a two-stage turn box where the two-way track ends (M
 EXTENSION_NOTE = ("Proposal: a painted curb extension at the corner, tan as NYC paints them and edged "
                   "in flexible posts, so the crosswalk is shorter, over the corner's "
                   f"{NO_STANDING_FT:g} ft no-standing zone, R.S. 39:4-138(e) (src/osm_osc.py).")
+APRON_NOTE = ("Proposal: a truck apron at the corner - a mountable concrete apron cars keep off and "
+              "buses and trucks may ride over. Not a survey.")
+SPEED_BAR_NOTE = ("Proposal: optical speed bars (MUTCD 2009 3B.22) - the stretch on the approach to the drop "
+                  "in the speed limit tagged `traffic_calming=markings`, drawn as bars spaced as FHWA-HRT-14-020 "
+                  "designs them. Not a survey.")
 RECENTRED_NOTE = ("Existing conditions: the way moved to the middle of its mapped kerbs (wiki "
                   "Key:placement), by src/osm_osc.py. Check before upload.")
 COMPASS = {"north": (0.0, 1.0), "south": (0.0, -1.0), "east": (1.0, 0.0), "west": (-1.0, 0.0)}
+
+
+def _selector(raw: dict) -> dict[str, tuple[str, ...]]:
+    """A selector (wiki-style tags): each key's values, a string as one value, as a tuple."""
+    return {k: tuple([v] if isinstance(v, str) else v) for k, v in raw.items()}
+
+
+def _chooses(tags: dict, ways: dict[str, tuple[str, ...]]) -> bool:
+    """Whether `tags` match a selector: each key's value is one of the selector's values."""
+    return all(tags.get(key) in values for key, values in ways.items())
+
+
+TREATMENTS = ("truck_aprons", "speed_reduction")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -161,7 +184,10 @@ class Proposal:
     takes `tags` on its `kerb` (a compass side; `{side}` in a key is each way's own left or right
     there), fitted to the kerbs by _design. Under each `[[retag]]` (`retag`, its rules) every street
     or crossing way chosen takes `tags` as they are, on existing conditions (retagged), a value in
-    braces a standards.toml figure written in feet. Nothing in src names a street: the file does."""
+    braces a standards.toml figure written in feet. `[truck_aprons]` (`truck_aprons`: the two
+    selectors of the legs a corner's apron lies between) and `[speed_reduction]` (`speed_reduction`:
+    the ways whose drops in speed get optical speed bars) are laid on top of either (_proposed), or
+    alone. Nothing in src names a street: the file does."""
     name: str
     note: str
     kerb_extensions: bool
@@ -169,36 +195,63 @@ class Proposal:
     kerb: str
     tags: dict[str, str]
     retag: tuple[tuple[dict[str, tuple[str, ...]], dict[str, str]], ...] = ()
+    truck_aprons: tuple[dict[str, tuple[str, ...]], ...] = ()
+    speed_reduction: dict[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path) -> Proposal:
         raw = tomllib.loads(path.read_text())
         section = "retag" if "retag" in raw else "track"
-        rules = raw["retag"] if section == "retag" else [raw.get("track", {})]
+        treated = [key for key in TREATMENTS if key in raw]
+        if section == "retag":
+            rules = raw["retag"]
+        elif "track" in raw or not treated:
+            rules = [raw.get("track", {})]
+        else:
+            rules = []                                       # treatments alone: no track, no retag
         rules = rules if isinstance(rules, list) else [rules]
-        problems = [f"unknown key {k!r}" for k in raw if k not in ("note", "kerb_extensions", section)]
+        problems = [f"unknown key {k!r}" for k in raw if k not in ("note", "kerb_extensions", section, *TREATMENTS)]
         for chosen in rules:
             problems += [f"{section}: unknown key {k!r}" for k in chosen
                          if k not in ("ways", "tags", *(("kerb",) if section == "track" else ()))]
             if not chosen.get("ways"):
                 problems.append(f"{section}.ways chooses nothing")
-        if section == "track" and rules[0].get("kerb") not in COMPASS:
+        if section == "track" and rules and rules[0].get("kerb") not in COMPASS:
             problems.append(f"track.kerb {rules[0].get('kerb')!r} is not one of {sorted(COMPASS)}")
+        apron, speed = raw.get("truck_aprons"), raw.get("speed_reduction")
+        if apron is not None:
+            if not isinstance(apron, dict):
+                problems.append("truck_aprons is not a table")
+            else:
+                problems += [f"truck_aprons: unknown key {k!r}" for k in apron if k != "legs"]
+                legs = apron.get("legs")
+                if not (isinstance(legs, list) and len(legs) == 2 and all(isinstance(x, dict) and x for x in legs)):
+                    problems.append("truck_aprons.legs is not two selectors")
+        if speed is not None:
+            if not isinstance(speed, dict):
+                problems.append("speed_reduction is not a table")
+            else:
+                problems += [f"speed_reduction: unknown key {k!r}" for k in speed if k != "ways"]
+                if not (isinstance(speed.get("ways"), dict) and speed["ways"]):
+                    problems.append("speed_reduction.ways chooses nothing")
         if not raw.get("note"):
             problems.append("no note: every edit a proposal writes says what it is")
         if problems:
             raise ValueError(f"{path}:\n  " + "\n  ".join(problems))
-        chosen = [({k: tuple([v] if isinstance(v, str) else v) for k, v in rule["ways"].items()},
-                   dict(rule.get("tags", {}))) for rule in rules]
+        chosen = [(_selector(rule["ways"]), dict(rule.get("tags", {}))) for rule in rules]
+        laid = {"truck_aprons": tuple(_selector(leg) for leg in apron["legs"]) if apron is not None else (),
+                "speed_reduction": _selector(speed["ways"]) if speed is not None else {}}
+        kerb_extensions = bool(raw.get("kerb_extensions", False))
+        if not rules:
+            return cls(path.stem, raw["note"], kerb_extensions, {}, "", {}, **laid)
         if section == "track":
-            return cls(path.stem, raw["note"], bool(raw.get("kerb_extensions", False)),
-                       chosen[0][0], rules[0]["kerb"], chosen[0][1])
-        return cls(path.stem, raw["note"], bool(raw.get("kerb_extensions", False)), {}, "", {},
+            return cls(path.stem, raw["note"], kerb_extensions, chosen[0][0], rules[0]["kerb"], chosen[0][1], **laid)
+        return cls(path.stem, raw["note"], kerb_extensions, {}, "", {},
                    tuple((ways, {k: _ft(in_unit(v[1:-1], "ft")) if v.startswith("{") else v
-                                 for k, v in tags.items()}) for ways, tags in chosen))
+                                 for k, v in tags.items()}) for ways, tags in chosen), **laid)
 
     def chooses(self, tags: dict, ways: dict[str, tuple[str, ...]] | None = None) -> bool:
-        return all(tags.get(key) in values for key, values in (ways or self.ways).items())
+        return _chooses(tags, ways or self.ways)
 
     def track_tags(self, side: str) -> dict[str, str]:
         return {key.format(side=side): value for key, value in self.tags.items()}
@@ -517,35 +570,73 @@ _RANK = ("motorway", "trunk", "primary", "secondary", "tertiary", "unclassified"
          "living_street")
 
 
-def _junction_face(network: StreetGraph, kerbs: _Kerbs, junction: int) -> Polygon | None:
-    """The face around `junction` enclosed by the mapped kerbs and, across each leg, its first
-    cross-section that meets its own kerb on both sides - None where that face is not closed."""
-    closing = []
-    for leg in network.legs(junction):
-        if leg.direction() is None:
+def _across(leg: Leg, at: float, own: BaseGeometry, reach: float) -> LineString | None:
+    """The cross-section `at` along `leg`, over its street's own area `own` and just past each
+    edge, so it crosses the kerb or area it ends on (the face it closes is the same for any
+    length that does). None where the leg's area does not reach there."""
+    line = leg.line()
+    middle = Point(_at_beyond(line, at, 0.0))
+    ray = LineString([_at_beyond(line, at, reach), _at_beyond(line, at, -reach)])
+    span = [LineString(part) for part in line_parts(ray.intersection(own))
+            if LineString(part).distance(middle) < SEAM_M]
+    if not span:
+        return None
+    a, b = np.asarray(span[0].coords[0]), np.asarray(span[0].coords[-1])
+    u = (b - a) / np.linalg.norm(b - a)
+    return LineString([a - u * OVERSHOOT_M, b + u * OVERSHOOT_M])
+
+
+def _junction_face(kerbs: _Kerbs, mouths: list[tuple[Leg, float]], centre: Point,
+                   surfaces: dict[str, BaseGeometry]) -> BaseGeometry | None:
+    """The surface of the junction at `centre`: inside the cross-section at each leg's mouth
+    (_mouths - where its paint ends too), out to the mapped kerbs and, at a corner with no kerb
+    mapped, to its legs' own areas (`surfaces`, by street); and each corner's fillet between its
+    legs' areas and its curved kerb, which the legs' areas, carried straight until they meet
+    their own kerb, leave out - out along the leg to where they do, past the mouth if the curve
+    runs on past it. None where that is not closed.
+
+    Every face these lines make that is reached from the node's without crossing a kerb is the
+    junction's, if it is inside the mouths or outside the legs' areas - a fillet past a mouth
+    can be a piece of its own."""
+    mouth_lines, closing = [], []
+    for leg, mouth in mouths:
+        own = surfaces.get(leg.street)
+        if own is None:
             continue
-        stations = Stations(leg.line())
-        left = kerbs.hits(leg.street, stations, 1)
-        right = kerbs.hits(leg.street, stations, -1)
-        both = np.flatnonzero(np.isfinite(left) & np.isfinite(right))
-        if not len(both):
-            return None
-        i = both[0]
-        # Run on just past each kerb, so the line crosses the kerb it ends on; the face it
-        # closes is the same for any length that does.
-        closing.append(LineString([stations.xy[i] + stations.left[i] * (left[i] + OVERSHOOT_M),
-                                   stations.xy[i] - stations.left[i] * (right[i] + OVERSHOOT_M)]))
+        stations, out = Stations(leg.line()), mouth
+        for sign in (1, -1):
+            met = np.flatnonzero(np.isfinite(kerbs.hits(leg.street, stations, sign)) & (stations.s >= mouth))
+            if len(met):
+                out = max(out, float(stations.s[met[0]]))
+        lines = [_across(leg, mouth, own, kerbs.ray_m), _across(leg, out, own, kerbs.ray_m)]
+        if None not in lines:
+            mouth_lines.append(lines[0])
+            closing.append(lines[1])
     if len(closing) < 2:
         return None
-    centre = Point(network.node_xy[junction])
-    hull = shapely.MultiLineString(closing).convex_hull
+    hull, inside = (shapely.MultiLineString(lines).convex_hull for lines in (closing, mouth_lines))
+    reach = hull.buffer(OVERSHOOT_M)
     near = [kerbs.segments[k] for k in kerbs.tree.query(hull, predicate="intersects")]
-    for face in shapely.get_parts(shapely.polygonize(shapely.get_parts(
-            shapely.unary_union([*closing, *near])))):
-        if face.contains(centre):
-            # Closed: inside its legs' cross-sections (to numerical precision).
-            return face if face.difference(hull).area <= face.area * 1e-9 else None
-    return None
+    edges = [shapely.intersection(own.boundary, reach) for own in surfaces.values() if own.intersects(hull)]
+    streets = shapely.union_all([own for own in surfaces.values() if own.intersects(hull)])
+    faces = list(shapely.get_parts(shapely.polygonize(shapely.get_parts(
+        shapely.unary_union([*mouth_lines, *closing, *near, *edges])))))
+    # Closed: inside its legs' cross-sections (to numerical precision).
+    faces = [face for face in faces if face.difference(hull).area <= face.area * 1e-9]
+    # The node's own faces: every one it touches - a way's area ends across the node.
+    found = [face for face in faces if face.distance(centre) < SEAM_M]
+    if not found:
+        return None
+    kerb = shapely.union_all(near).buffer(SEAM_M)
+    while True:
+        joined = shapely.union_all(found)
+        more = [face for face in faces if not any(face.equals(f) for f in found)
+                and face.boundary.intersection(joined.boundary).difference(kerb).length > SEAM_M]
+        if not more:
+            break
+        found += more
+    return shapely.union_all([f for f in found if f.difference(inside).area <= f.area * 1e-9
+                              or f.difference(streets).area > f.area / 2])
 
 
 def _ramp_gaps(layers: dict, frame: LocalFrame, report: Counter[str]) -> None:
@@ -757,10 +848,10 @@ def _mouths(network: StreetGraph, kerbs: _Kerbs, stops: _Stops,
     so that is where it crosses the centre line or where it meets either kerb (_Kerbs.band_reach)
     - a kerb not mapped there, that side's edge by the street's width (_band_span). One station
     for the whole street, as a section is laid square across it: ending each side at its own
-    would shift the lanes the far side is laid against (src/osm_world.py:_Reader.cross_section).
+    would shift the lanes the far side is laid against (src/osm_world.py:Reader.cross_section).
     With no crosswalk, at the cross street's kerb line, else at half the cross street's width.
     Inside it a street carries no kerbside markings; the reader cuts the band out of whatever
-    reaches it (src/osm_world.py:_Reader.on_carriageway)."""
+    reaches it (src/osm_world.py:Reader.on_carriageway)."""
     half = {n: h for n, (h, _band) in bands.items()}
     out = []
     for junction in sorted(network.junctions):
@@ -942,6 +1033,7 @@ def existing_markings(area: str, kerb_extensions: bool = False) -> tuple[OsmChan
     # The street as it is built: its surface out to its own kerbs, and on a side with none, half its
     # block's width from the way - as `area:highway`, named like the street. Paint is laid from the
     # way's `width`, not from this; the reader keeps it on this surface.
+    drawn: dict[str, list[Polygon]] = defaultdict(list)
     for way_id, way in network.streets.items():
         stations, left, right = sides[way_id]
         half = np.full(len(stations.s), carriageway_width_m(way["tags"])[0] / 2)
@@ -952,27 +1044,31 @@ def existing_markings(area: str, kerb_extensions: bool = False) -> tuple[OsmChan
         tags = {"area:highway": way["tags"]["highway"], "note": AREA_NOTE}
         if way["tags"].get("surface"):
             tags["surface"] = way["tags"]["surface"]     # the street's surface is its area's
-        if way["tags"].get("name"):
-            tags["name"] = way["tags"]["name"]
+        # its street's identity, so the area is that street's (street_of reads the same keys)
+        tags |= {key: way["tags"][key] for key in ("name", "ref") if way["tags"].get(key)}
         for ring in stations.strips(-_carried(stations.s, right, half), _carried(stations.s, left, half)):
             ways.append(_closed_way(ring, tags, ids, frame, nodes))
+            drawn[street_key(way)].append(Polygon(ring))
 
-    # Each junction's area: the face around its node that the mapped kerbs enclose, each leg closed
-    # by its first cross-section that meets its own kerb on both sides. Where a corner's kerb is
-    # not mapped the face is not closed - it runs out past those cross-sections - and none is
-    # written.
+    # Each junction's area: inside each leg's mouth, out to the mapped kerbs, and at a corner with
+    # none, to its legs' own areas just written; and each corner's fillet out to its curved kerb.
+    surfaces = {street: shapely.union_all(parts) for street, parts in drawn.items()}
+    at_junction: dict[int, list[tuple[Leg, float]]] = defaultdict(list)
+    for leg, mouth in mouths:
+        at_junction[leg.junction].append((leg, mouth))
     for junction in sorted(network.junctions):
-        face = _junction_face(network, kerbs, junction)
+        face = _junction_face(kerbs, at_junction[junction], Point(network.node_xy[junction]), surfaces)
         if face is None:
-            report["junctions with no area: a corner's kerb not mapped"] += 1
+            report["junctions with no area: not closed about the node"] += 1
             continue
-        report["junctions with an area, enclosed by their kerbs"] += 1
+        report["junctions with an area, to their mouths and kerbs"] += 1
         legs = network.legs(junction)
         rank = max((network.streets[leg.steps[0][0]]["tags"]["highway"] for leg in legs),
                    key=lambda h: -_RANK.index(h) if h in _RANK else -len(_RANK))
-        ways.append(_closed_way(list(face.exterior.coords),
-                                {"area:highway": rank, "junction": "yes", "note": AREA_NOTE},
-                                ids, frame, nodes))
+        for part in shapely.get_parts(face):
+            ways.append(_closed_way(list(part.exterior.coords),
+                                    {"area:highway": rank, "junction": "yes", "note": AREA_NOTE},
+                                    ids, frame, nodes))
 
     _ramp_gaps(layers, frame, report)
 
@@ -1132,6 +1228,36 @@ MIN_BUFFER_FT = in_unit("track.min_buffer", "ft")
 BICYCLE_LENGTH_FT = in_unit("turn_box.bicycle_length", "ft")
 TURN_BOX_QUEUE_BICYCLES = int(in_unit("turn_box.queue", "1"))
 TURN_BOX_LENGTH_FT = BICYCLE_LENGTH_FT * TURN_BOX_QUEUE_BICYCLES
+
+
+def _crossed(world: _World, ways, report: Counter[str], turned: dict | None = None,
+             ) -> dict[int, dict[str, list[tuple[float, float]]]]:
+    """Each of `ways`' kerbs, per side: where traffic crosses it (_openings), with any stretch
+    `turned` (_turned_across) adds, merged."""
+    network, branches = world.network, world.layers["driveways"] + world.layers["parking_aisles"]
+    turned = turned or {}
+    return {w: {side: _merged(_openings(network.streets[w], network.lines[w], sign, world.kerbs, branches,
+                                        world.frame, report) + turned.get(w, {}).get(side, []),
+                              network.lines[w].length)
+                for side, sign in (("left", 1), ("right", -1))}
+            for w in ways}
+
+
+def stalls_today(area: str, existing: OsmChange, report: Counter[str]) -> None:
+    """Into `report`: the stalls `existing` would hold if every kerb OSM lets be parked
+    (_may_park) were marked, laid as the proposal lays them (_stall_layout), by street and in
+    all. Its carriageway's width is not asked: whether a parking lane fits beside the travel
+    lanes is the proposal's question (_design), not today's sign."""
+    world = _World.of(area, existing)
+    network = world.network
+    kerbs = pd.DataFrame.from_dict({w: {f"parking_{side}_ft": float(_may_park(way["tags"], side))
+                                        for side in ("left", "right")}
+                                    for w, way in network.streets.items()}, orient="index")
+    stalls = _stall_layout(network, kerbs, _crossed(world, kerbs.index, Counter()))
+    for (w, _side), (middles, _stretches) in stalls.items():
+        name = street_of(network.streets[w]["tags"]) or "unnamed"
+        report[f"parking stalls if every kerb free to park were marked: {name}"] += len(middles)
+        report["parking stalls if every kerb free to park were marked"] += len(middles)
 
 
 def _samples(line: LineString, kerbs: _Kerbs, street: str) -> Stations:
@@ -1333,7 +1459,7 @@ def _tag_pieces(way: dict, line: LineString, network: StreetGraph, kerbs: _Kerbs
     `crossed_at` (_openings). Each parked kerb (`parked`, side -> sign) is parked where `stalls`
     (_stall_layout) lays whole stalls and hatched elsewhere, its parking lane given to its
     shoulder. A parked piece's `parking:<side>:capacity` is the stalls whose middle is on it; the
-    reader lays them along the whole run (src/osm_world.py:_Reader.stall_all). Where the
+    reader lays them along the whole run (src/osm_world.py:Reader.stall_all). Where the
     kerbs stand closer than its block's section needs (`need_ft`, _blocks), the way is split there
     too and that piece narrowed (_narrowed) to the block's least kerb to kerb (`least_m`) - the
     markings give locally, never the whole street, and every narrowed piece of a block alike."""
@@ -1368,7 +1494,7 @@ def _tag_pieces(way: dict, line: LineString, network: StreetGraph, kerbs: _Kerbs
         piece_tags = dict(tags)
         for side in sides:
             if crossed[side] and piece_tags.get(f"shoulder:{side}:markings") == "hatched":
-                del piece_tags[f"shoulder:{side}:markings"]
+                piece_tags[f"shoulder:{side}:markings"] = "dotted"
                 report["hatching broken where traffic crosses the kerb (ft)"] += length_ft
         if track:
             side, facing, _sign = track
@@ -1389,8 +1515,9 @@ def _tag_pieces(way: dict, line: LineString, network: StreetGraph, kerbs: _Kerbs
             piece_tags[f"parking:{side}"] = "no"
             if not crossed[side]:
                 # No whole stall here: its parking lane is hatched with the shoulder.
-                shoulder_ft = (width_m(piece_tags.get(f"shoulder:{side}:width")) or 0.0) / FT_TO_M
-                piece_tags[f"shoulder:{side}:width"] = _ft(shoulder_ft + lane_ft)
+                shoulder_ft = (shoulder_width(piece_tags, side) or 0.0) / FT_TO_M
+                piece_tags |= {f"shoulder:{side}": "yes", f"shoulder:{side}:width": _ft(shoulder_ft + lane_ft),
+                               f"shoulder:{side}:markings": "hatched"}
                 report["kerb too short for a whole stall, hatched (ft)"] += length_ft
         layout = next((layout for lo, hi, layout in layouts if lo <= middle <= hi), None)
         if layout is not None:
@@ -1436,16 +1563,16 @@ def _laid_as(piece: dict, layout: dict) -> dict:
         if key in ("width", "width:lanes") or (key.startswith("cycleway:") and key.endswith((":width", ":buffer"))):
             out[key] = value
     for side in ("left", "right"):
-        shoulder = width_m(layout.get(f"shoulder:{side}:width")) or 0.0
+        shoulder_m = shoulder_width(layout, side) or 0.0
         lane = width_m(layout.get(f"parking:{side}:width")) or 0.0 if layout.get(f"parking:{side}") == "lane" else 0.0
         if out.get(f"parking:{side}") == "lane" and lane:
             out[f"parking:{side}:width"] = _ft(lane / FT_TO_M)
-            out[f"shoulder:{side}:width"] = _ft(shoulder / FT_TO_M)
+            out[f"shoulder:{side}:width"] = _ft(shoulder_m / FT_TO_M)
         else:
             if out.get(f"parking:{side}") == "lane":            # the layout drops this side's parking
                 out = {k: v for k, v in out.items() if not k.startswith(f"parking:{side}")}
                 out[f"parking:{side}"] = "no"
-            out[f"shoulder:{side}:width"] = _ft((shoulder + lane) / FT_TO_M)
+            out[f"shoulder:{side}:width"] = _ft((shoulder_m + lane) / FT_TO_M)
     return out
 
 
@@ -1499,9 +1626,9 @@ def _design(network: StreetGraph, route: set[int], kerb: str, resign: bool = Fal
     track that leaves them at exactly that - TRACK_FT, else CONSTRAINED_TRACK_FT - and its
     BUFFER_FT buffer, which gives first (the give order) down to MIN_BUFFER_FT
     before a block loses its track, on `kerb` (a compass side), with all the spare to the other; elsewhere the spare
-    halved between the kerbs. Each kerb's spare, lane outward: a parking lane against the lane, up
-    to PARKING_LANE_FT, where OSM lets that kerb be parked and the spare holds MIN_STALL_FT; then
-    the rest a hatched shoulder. Applied to every way on the route, and every
+    halved between the kerbs (_spare_share). Each kerb's spare, lane outward: a parking lane against
+    the lane, up to PARKING_LANE_FT, where OSM lets that kerb be parked and the spare holds
+    MIN_STALL_FT; then the rest a hatched shoulder (_section_tags). Applied to every way on the route, and every
     other whose centre line is painted, that holds two lanes."""
     ways = list(network.streets.values())
     lines = [network.lines[w["id"]] for w in ways]
@@ -1531,15 +1658,22 @@ def _design(network: StreetGraph, route: set[int], kerb: str, resign: bool = Fal
     spare = room - 2 * LANE_FT - np.where(tracked, d["track_ft"] + d["buffer_ft"], 0.0)
     d["applies"] = (on_route | d["painted"]) & (spare >= 0)
     # Which kerb the track takes, and so whose spare is none.
-    track_is = {"left": d["track_left"], "right": ~d["track_left"]}
-    for side in ("left", "right"):
-        mine = np.where(tracked, np.where(track_is[side], 0.0, spare), spare / 2)
+    track_is = {"left": tracked & d["track_left"], "right": tracked & ~d["track_left"]}
+    for side, other in (("left", "right"), ("right", "left")):
+        mine = _spare_share(spare, track_is[side], track_is[other])
         # Whether a stretch of this kerb is long enough for a stall is _tag_pieces', which sees
         # the kerb's openings; here a kerb parks where its spare holds a parking lane.
-        parks = d[f"may_{side}"] & (mine >= MIN_STALL_FT) & ~(tracked & track_is[side])
+        parks = d[f"may_{side}"] & (mine >= MIN_STALL_FT) & ~track_is[side]
         d[f"parking_{side}_ft"] = np.where(parks, np.floor(np.minimum(mine, PARKING_LANE_FT) * 12) / 12, 0.0)
-        d[f"shoulder_{side}_ft"] = np.maximum(0.0, np.floor((mine - d[f"parking_{side}_ft"]) * 12) / 12)
     return d.set_index("id")
+
+
+def _spare_share(spare, at_kerb, other_at_kerb):
+    """A kerb's share of the spare its street's `width` leaves its section: none where a cycleway
+    lies at that kerb - it runs out to the kerb as built (Reader.band), so no shoulder is outside
+    it - and so all of it where one lies at the other kerb; else half. On a block's arrays
+    (_design) or one way's floats (_shoulders)."""
+    return np.where(at_kerb, 0.0, np.where(other_at_kerb, spare, spare / 2))
 
 
 def _section_tags(osm: dict, row, proposal: Proposal) -> dict:
@@ -1561,7 +1695,10 @@ def _section_tags(osm: dict, row, proposal: Proposal) -> dict:
             # An unparked kerb keeps what OSM says forbids it - the restriction and its reason.
             tags[f"parking:{side}"] = "no"
             tags |= {key: v for key, v in _per_side(osm).items() if key.startswith(f"parking:{side}:restriction")}
-        tags |= {f"shoulder:{side}": "yes", f"shoulder:{side}:width": _ft(getattr(row, f"shoulder_{side}_ft"))}
+    tags |= _shoulders(tags)
+    for side in ("left", "right"):
+        if shoulder(tags, side) != "yes":
+            continue
         # Hatched - but with curb extensions a corner's no-standing zone is unmarked: the extension
         # is that zone's marking (_extensions), and the turn inside its arc is the street's.
         zone = proposal.kerb_extensions and tags.get(f"parking:{side}:restriction:reason") == "junction"
@@ -1797,8 +1934,8 @@ def _track_ends(mouths: list[tuple[Leg, float]], network: StreetGraph, applied: 
                 frame: LocalFrame, ids: Iterator[int], nodes: list[NewNode],
                 created: list[WayChange], report: Counter[str], proposal: Proposal) -> None:
     """Where the track meets each junction: it ends at the mouth (_mouths) of every leg of the
-    route that carries it - `applied`'s `track_ft` wide on its `track_left` (else right) kerb,
-    inside any shoulder there. Two such legs at a junction are joined across it by a cycle crossing -
+    route that carries it - `applied`'s `track_ft` wide on its `track_left` (else right) kerb, with
+    no shoulder outside it (_shoulders). Two such legs at a junction are joined across it by a cycle crossing -
     `highway=cycleway` + `cycleway=crossing` (wiki), straight from the track's end on one to its
     end on the other: `oneway=no`, unless the track carries its riders one way (`track_along`,
     whether they ride in the way's direction: rides_along), when it is `oneway=yes` from the end
@@ -1816,13 +1953,12 @@ def _track_ends(mouths: list[tuple[Leg, float]], network: StreetGraph, applied: 
             continue
         forward = leg.steps[k + 1][1] > leg.steps[k][1]
         near = (1 if row["track_left"] else -1) * (1 if forward else -1)   # the leg's left, +1
-        own = "left" if row["track_left"] else "right"
         along = row.get("track_along")
         along = None if pd.isna(along) else bool(along)        # None: ridden both ways
         # Across the junction and in the box, the track's own colour: its way's, else as the
         # proposal tags it.
         colour = row.get("track_colour") or proposal.tags.get("cycleway:{side}:surface:colour")
-        by_junction[leg.junction].append((leg, mouth, near, (row["width_ft"] / 2 - row[f"shoulder_{own}_ft"]) * FT_TO_M,
+        by_junction[leg.junction].append((leg, mouth, near, row["width_ft"] / 2 * FT_TO_M,
                                           row["track_ft"], None if along is None else along != forward, colour))
     for ends in by_junction.values():
         colour = {"surface:colour": ends[0][-1]} if ends[0][-1] else {}
@@ -1897,12 +2033,13 @@ def _extensions(area: str, change: OsmChange, ids: Iterator[int],
     snapped to OSM_GRID_M, so it is whole as written. Flexible posts, `barrier=bollard` +
     `bollard=flexible` nodes (wiki Tag:barrier=bollard), run down it, half its narrower end's width
     in from the travel lanes (_posts). The crosswalk is left as OSM maps it: the reader paints the
-    extension over it (src/osm_world.py:_Reader.crossing). The nodes and ways it adds."""
+    extension over it (src/osm_world.py:Reader.crossing). The nodes and ways it adds."""
     layers, reader = read(area, change)
     world = _World(area, layers, reader.frame, reader.graph)
     frame, network, mouths = reader.frame, reader.graph, dict(world.mouths)
     node_tags = {n["id"]: n["tags"] for n in layers["traffic_control"] if "lon" in n}
     node_of = {leg: node for leg, _datum, node in world.datums}
+    drawn = _drawn_edge(reader)
     bikeway = shapely.union_all(reader.bikeway)
     free = reader.carriageway().difference(bikeway)                     # the street off every bikeway
     nodes: list[NewNode] = []
@@ -1912,20 +2049,19 @@ def _extensions(area: str, change: OsmChange, ids: Iterator[int],
             pair = ((a, "left", 1), (b, "right", -1))
             if not any(side in _extension_sides(leg, node_of.get(leg), node_tags) for leg, side, _sign in pair):
                 continue
-            edges = [_tangent_edge(reader, network, leg, sign, mouths.get(leg, 0.0)) for leg, _side, sign in pair]
+            edges = [_tangent_edge(network, leg, sign, mouths.get(leg, 0.0), drawn) for leg, _side, sign in pair]
             reach = [_zone_end(leg, side, network) for leg, side, _sign in pair]
             # Past both kerbs: each leg's zone starts past the other's kerb line (_datums).
             depth = sum(reach) + OVERSHOOT_M
-            shape = free.intersection(_beside(edges[0], reach[0], depth)).intersection(_beside(edges[1], reach[1], depth))
             ends = [e.point + e.out * out_to for e, out_to in zip(edges, reach, strict=True)]
             meet = centre(*edges, 0.0)                         # where the two edges meet; None where they run on
-            corner = [] if meet is None else [meet]
             # The corner rounded to the effective radius on the lane edges (NJDOT 6.4.3, src/turning.py):
             # the turn inside the arc stays the street's.
-            if (turn := arc(*edges, EFFECTIVE_RADIUS_M)) is not None:
-                shape = shape.difference(Polygon([meet, *turn.coords]))
+            turn = arc(*edges, EFFECTIVE_RADIUS_M)
+            shape = shapely.set_precision(_corner_street(free, edges, reach, depth, meet, turn), OSM_GRID_M)
+            corner = [] if meet is None else [meet]
+            if turn is not None:
                 corner = list(turn.coords)
-            shape = shapely.set_precision(shape, OSM_GRID_M)
             lanes = LineString([ends[0], *corner, ends[1]])    # the travel lanes' edge, round the corner
             # Each piece carries the kerb out to a travel lane, car or bike: against one.
             pieces = [piece for piece in shapely.get_parts(shape) if _paintable(piece)
@@ -1945,6 +2081,174 @@ def _extensions(area: str, change: OsmChange, ids: Iterator[int],
     return nodes, ways
 
 
+def _corner_street(free: BaseGeometry, edges: list[Edge], reach: list[float], depth: float,
+                   meet: np.ndarray | None, turn: LineString | None) -> BaseGeometry:
+    """The street on the corner side of two tangent edges: `free` beside each edge out to its `reach`
+    and `depth` in (_beside), less the turn `turn` a car keeps - the arc from `meet`, where the edges
+    meet, round to it (src/turning.py). Shared by _extensions and apron_shape."""
+    shape = free.intersection(_beside(edges[0], reach[0], depth)).intersection(_beside(edges[1], reach[1], depth))
+    if turn is not None:
+        shape = shape.difference(Polygon([meet, *turn.coords]))
+    return shape
+
+
+def apron_shape(free: BaseGeometry, a: Edge, b: Edge, radius: float, keep_clear: BaseGeometry) -> list[Polygon]:
+    """The corner a truck apron takes (_aprons): the street `free` on the corner side of the tangent
+    edges `a` and `b`, outside the arc of `radius` a car keeps - tangent to both, from where it leaves
+    `a` to where it meets `b` - and a SEAM_M off `keep_clear` (so it never touches a crosswalk); the
+    pieces _paintable, snapped to OSM_GRID_M.
+    None where no arc joins the edges."""
+    turn = arc(a, b, radius)
+    if turn is None:
+        return []
+    reach = [float((turn.coords[0] - a.point) @ a.out), float((turn.coords[-1] - b.point) @ b.out)]
+    depth = sum(reach) + OVERSHOOT_M
+    shape = _corner_street(free, [a, b], reach, depth, centre(a, b, 0.0), turn).difference(keep_clear.buffer(SEAM_M))
+    return [piece for piece in shapely.get_parts(shapely.set_precision(shape, OSM_GRID_M)) if _paintable(piece)]
+
+
+def _apron_kerbs(piece: Polygon, area: WayChange, edge: BaseGeometry, ids: Iterator[int]) -> list[WayChange]:
+    """The kerb of a truck apron's outline `piece`, whose closed way is `area` (_aprons): the runs of its
+    edges whose midpoints lie farther than SEAM_M from the carriageway's `edge` - those facing traffic
+    and the crosswalks; the curb edges are not kerbed. Each run is a way over the area's own nodes,
+    barrier=kerb + kerb=apron (APRON_NOTE). A run across the ring's first node is one way."""
+    nodes = area.node_ids
+    count = len(nodes) - 1                                  # the ring closes on its first node
+    coords = np.asarray(piece.exterior.coords)
+    kerb = [edge.distance(Point(m[0], m[1])) > SEAM_M for m in (coords[:-1] + coords[1:]) / 2]
+    tags = {"barrier": "kerb", "kerb": "apron", "note": APRON_NOTE}
+    if not any(kerb):
+        return []
+    if all(kerb):
+        return [WayChange(next(ids), "create", tuple(nodes), tags)]
+    start = kerb.index(False)
+    runs: list[list[int]] = []
+    run: list[int] = []
+    for k in range(1, count + 1):                           # ends on `start`, which is no kerb
+        i = (start + k) % count
+        if kerb[i]:
+            run.append(i)
+        elif run:
+            runs.append(run)
+            run = []
+    return [WayChange(next(ids), "create", tuple(nodes[(r[0] + t) % count] for t in range(len(r) + 1)), tags)
+            for r in runs]
+
+
+def _aprons(area: str, change: OsmChange, ids: Iterator[int], report: Counter[str],
+            legs: tuple[dict[str, tuple[str, ...]], ...]) -> tuple[list[NewNode], list[WayChange]]:
+    """A truck apron (Proposal.truck_aprons) at each corner between a leg whose first way matches
+    `legs[0]` and one matching `legs[1]`, on `change`'s world as drawn (src/osm_world.py:read): the
+    street outside both legs' travel lanes - each leg's tangent edge (_tangent_edge), as _extensions
+    takes it - outside the car's turn (apron_shape), off every bikeway and crosswalk. Each piece is
+    a closed way `area:highway=apron` (APRON_NOTE), kerbed by _apron_kerbs. The nodes and ways it adds."""
+    layers, reader = read(area, change)
+    world = _World(area, layers, reader.frame, reader.graph)
+    frame, network, mouths = reader.frame, reader.graph, dict(world.mouths)
+    drawn = _drawn_edge(reader)
+    free = reader.carriageway().difference(shapely.union_all(reader.bikeway))
+    curb = reader.carriageway().boundary
+    keep_clear = shapely.union_all(reader.crosswalk_bands)
+    nodes: list[NewNode] = []
+    ways: list[WayChange] = []
+
+    def matches(leg: Leg, selector: dict[str, tuple[str, ...]]) -> bool:
+        return _chooses(network.ways[leg.steps[0][0]]["tags"], selector)
+
+    for junction in sorted(network.junctions):
+        for a, b in network.corners(junction):
+            if not ((matches(a, legs[0]) and matches(b, legs[1])) or (matches(a, legs[1]) and matches(b, legs[0]))):
+                continue
+            edges = [_tangent_edge(network, leg, sign, mouths.get(leg, 0.0), drawn) for leg, sign in ((a, 1), (b, -1))]
+            pieces = apron_shape(free, edges[0], edges[1], si("apron.car_radius"), keep_clear)
+            for piece in pieces:
+                area_way = _closed_way(list(piece.exterior.coords), {"area:highway": "apron", "note": APRON_NOTE},
+                                       ids, frame, nodes)
+                ways += [area_way, *_apron_kerbs(piece, area_way, curb, ids)]
+            if pieces:
+                report["corners with a truck apron"] += 1
+    return nodes, ways
+
+
+def _speed_bars(area: str, change: OsmChange, ids: Iterator[int], report: Counter[str],
+                ways: dict[str, tuple[str, ...]]) -> tuple[list[NewNode], list[WayChange]]:
+    """The optical speed bars (Proposal.speed_reduction) as tags: on each approach to a drop in `maxspeed`
+    along the streets `ways` chooses, the stretch back from the drop as long as the last speed_bar_offsets
+    at the approach's posted speed plus speed_bar.width. Where the drop is a junction, the stretch starts
+    back from the approach's mouth into it (_mouths), not from the junction's node, so none is in the
+    junction. The approach runs back through the pieces that carry it (StreetGraph.onward) while each is
+    chosen and posted at that speed. Each piece wholly inside the stretch is `traffic_calming=markings`
+    (SPEED_BAR_NOTE); the pieces it starts and ends in are split there. Returns the nodes added and the
+    way changes, a way's first piece keeping its id: each replaces any way change on `change` with the
+    same id (_proposed)."""
+    layers, reader = read(area, change)
+    frame, network = reader.frame, reader.graph
+    mouths = dict(_World(area, layers, frame, network).mouths)
+    created = {w.id for w in change.ways if w.action == "create"}
+    marks: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    nodes: list[NewNode] = []
+    found: list[WayChange] = []
+
+    def posted(way_id: int) -> float:
+        return _mph(network.ways[way_id]["tags"].get("maxspeed"))
+
+    def approach(way_id: int) -> bool:
+        """Whether this piece can carry the approach: a chosen street, drawn with its lanes."""
+        return (way_id in network.streets and way_id in reader.lane_bounds
+                and _chooses(network.ways[way_id]["tags"], ways))
+
+    for way_id in network.streets:
+        for end in (0, -1):
+            on = network.onward(way_id, end)
+            if not approach(way_id) or on is None or not _chooses(network.ways[on[0]]["tags"], ways):
+                continue
+            own_mph = posted(way_id)
+            if not 0 < posted(on[0]) < own_mph:
+                continue
+            reach = speed_bar_offsets(own_mph)[-1] + si("speed_bar.width")
+            # the stretch is [start, stop) back from the drop node: past the mouth, where it is a junction
+            drop = network.ways[way_id]["node_ids"][end]
+            leg = None
+            if drop in network.junctions:
+                index = 0 if end == 0 else len(network.streets[way_id]["node_ids"]) - 1
+                leg = next((leg for leg in network.legs(drop) if leg.steps[0] == (way_id, index)), None)
+                if leg is not None:
+                    report["optical speed bars: stretch ended at a junction's mouth"] += 1
+            start = mouths.get(leg, 0.0) if leg is not None else 0.0
+            stop = start + reach
+            piece, toward, offset, seen = way_id, end, 0.0, set()
+            while piece not in seen and offset < stop:
+                seen.add(piece)
+                length = network.lines[piece].length
+                # the station span, from this piece's drop-side end, that lies within the stretch
+                lo, hi = max(start - offset, 0.0), min(stop - offset, length)
+                if hi > lo:
+                    marks[piece].append((lo, hi) if toward == 0 else (length - hi, length - lo))
+                offset += length
+                back = network.onward(piece, -1 if toward == 0 else 0)
+                if back is None or not approach(back[0]) or posted(back[0]) != own_mph:
+                    break
+                piece, toward = back
+            report["optical speed bars: stretches marked"] += 1
+            report["optical speed bars: marked (ft)"] += round(reach / FT_TO_M)
+
+    for way_id, found_spans in marks.items():
+        line, base = network.lines[way_id], network.ways[way_id]
+        spans = _merged(found_spans, line.length)
+        node_ids, node_st, at = _split(line, base["node_ids"], network.stations[way_id],
+                                       [x for span in spans for x in span], ids, frame, nodes)
+        action = "create" if way_id in created else "modify"
+        for k, (a, b) in enumerate(_pieces(len(node_ids), at)):
+            middle = (node_st[a] + node_st[b]) / 2
+            tags = dict(base["tags"])
+            if any(lo <= middle <= hi for lo, hi in spans):
+                tags = _with_note({**tags, "traffic_calming": "markings"}, SPEED_BAR_NOTE)
+            piece = tuple(node_ids[a:b + 1])
+            found.append(WayChange(way_id, action, piece, tags) if k == 0
+                         else WayChange(next(ids), "create", piece, tags))
+    return nodes, found
+
+
 def _width(area: BaseGeometry, point: np.ndarray, inward: np.ndarray, depth: float) -> float:
     """How far `area` runs in from `point` along `inward`, up to `depth`; 0 where it does not start there."""
     ray = LineString([point, point + inward * depth]).intersection(area)
@@ -1962,46 +2266,117 @@ def _posts(path: LineString, area: Polygon, frame: LocalFrame, ids: Iterator[int
                                  {"barrier": "bollard", "bollard": "flexible"}))
 
 
+def _corner_legs(network: StreetGraph) -> Iterator[tuple[int, Leg, Leg]]:
+    """Every corner: its junction and its two legs. A corner is between a leg and the next
+    anticlockwise, the right turn from the first into the second; none where a oneway's traffic
+    cannot make it."""
+    for junction in sorted(network.junctions):
+        for a, b in network.corners(junction):
+            if not (a.outbound or b.inbound) and is_corner(a, b):
+                yield junction, a, b
+
+
 def turns(area: str, change: OsmChange) -> list[tuple[tuple, str, float]]:
-    """Every corner's effective turning radius (src/turning.py) in `change`'s world as drawn
-    (src/osm_world.py:read): the corner - its junction and its two legs, by street and the junction
-    each reaches - its name and the radius. A corner is between a leg and the next anticlockwise, the right
-    turn from the first into the second; none where a oneway's traffic cannot make it. The arc may
-    not leave the drawn carriageway or touch a post, or cross into a strip a car may stand in."""
+    """Every corner's (_corner_legs) effective turning radius (src/turning.py) in `change`'s world
+    as drawn (src/osm_world.py:read): the corner - its junction and its two legs, by street and the
+    junction each reaches - its name and the radius. The arc may not leave the drawn carriageway or
+    touch a post, or enter a strip a car may stand in or a track (`cycleway=track`, separated from
+    the road) - but where the track is dotted for traffic to cross it, and at its cycle crossing. A
+    painted bike lane it may sweep across, as NJDOT 6.4.3's effective radius does."""
     layers, reader = read(area, change)
     network, mouth = reader.graph, dict(_World(area, layers, reader.frame, reader.graph).mouths)
     drivable = reader.carriageway().buffer(SEAM_M)
-    # A parked strip shrunk by a seam: its edge is the lane's, which the arc may run along.
+    # A parked strip or track shrunk by a seam: its edge is the lane's, which the arc may run along.
     blocked = shapely.union_all([Point(p["position_m"][:2]) for p in reader.out["props"] if p["type"] == "bollard"]
-                                + [strip.buffer(-SEAM_M) for strip in reader.parked])
+                                + [strip.buffer(-SEAM_M) for strip in reader.parked + reader.tracks(crossed=False)])
     shapely.prepare(drivable)
     shapely.prepare(blocked)
+
+    drawn = _drawn_edge(reader)
     found = []
-    for junction in sorted(network.junctions):
-        for a, b in network.corners(junction):
-            if a.outbound or b.inbound or not is_corner(a, b):
-                continue
-            radius = effective_radius(*(_tangent_edge(reader, network, leg, side, mouth[leg]) for leg, side in ((a, 1), (b, -1))),
-                                      drivable, blocked)
-            if radius is None:
-                continue
+    for junction, a, b in _corner_legs(network):
+        radius = effective_radius(*(_tangent_edge(network, leg, side, mouth[leg], drawn) for leg, side in ((a, 1), (b, -1))),
+                                  drivable, blocked)
+        if radius is not None:
             found.append(((junction, a.street, a.end, b.street, b.end), f"{a.street} to {b.street}", radius))
     return found
 
 
-def _tangent_edge(reader, network: StreetGraph, leg: Leg, side: int, mouth: float) -> Edge:
-    """The leg's tangent edge on `side` (+1 its left; src/turning.py): its travel lane's edge as
-    the reader drew it where its first piece past the junction's mouth begins, straight along the
-    leg's direction there and from the junction out."""
-    k = next((k for k in _past_mouth(leg, mouth, network) if leg.steps[k][0] in reader.lane_edges), None)
+def _drawn_edge(reader) -> Callable[[int, bool, int], float | None]:
+    """A way's travel lane's edge as the reader drew it, for _tangent_edge."""
+    def drawn(way: int, on_left: bool, at: int) -> float | None:
+        if way not in reader.lane_bounds:
+            return None
+        bounds = reader.lane_bounds[way]
+        return float(np.atleast_1d(bounds[0] if on_left else -bounds[-1])[at])
+    return drawn
+
+
+def _turned_across(network: StreetGraph, mouths: list[tuple[Leg, float]],
+                   tags_of: dict[int, dict]) -> dict[int, dict[str, list[tuple[float, float]]]]:
+    """Where each corner's (_corner_legs) design turn crosses a track (`cycleway=track`) on either
+    of its legs - the arc of EFFECTIVE_RADIUS_M tangent to its two travel lanes' edges
+    (src/turning.py), as the tags each way will carry (`tags_of`) lay them (kerb_section): on each
+    way, on its track's side, the stretch from where the track begins - its first piece past the
+    junction's mouth (_past_mouth) - out to the furthest the arc is in the track - way -> side ->
+    stretches."""
+    mouth = dict(mouths)
+
+    def tagged(way: int, on_left: bool, _at: int) -> float | None:
+        if way not in tags_of:
+            return None
+        tags = tags_of[way]
+        return carriageway_width_m(tags)[0] / 2 - kerb_section(tags, "left" if on_left else "right").inside_m
+
+    out: dict[int, dict[str, list[tuple[float, float]]]] = defaultdict(lambda: defaultdict(list))
+    for _junction, a, b in _corner_legs(network):
+        turn = arc(*(_tangent_edge(network, leg, side, mouth[leg], tagged) for leg, side in ((a, 1), (b, -1))),
+                   EFFECTIVE_RADIUS_M)
+        if turn is None:
+            continue
+        for leg, side in ((a, 1), (b, -1)):
+            k = next(_past_mouth(leg, mouth[leg], network), None)
+            if k is None or leg.steps[k][0] not in tags_of:
+                continue
+            (way, i), (_way, j) = leg.steps[k], leg.steps[k + 1]
+            own = "left" if (side > 0) == (j > i) else "right"
+            tags = tags_of[way]
+            if cycleway(tags, own) != "track":
+                continue
+            kerb = kerb_section(tags, own)
+            outer = carriageway_width_m(tags)[0] / 2 - kerb.cycleway_from_m
+            along = leg.line()
+            reach = max((s for s, offset in (_station(along, xy) for xy in turn.coords)
+                         if outer - kerb.cycleway_m - SEAM_M <= side * offset <= outer), default=None)
+            if reach is None:
+                continue
+            forward = _leg_forward(leg)
+            # Each way's stretch short of where the track begins: one, from the junction's end of it.
+            inside: dict[int, tuple[float, float]] = {}
+            for w, lo, hi in leg.dark(max(mouth[leg], float(leg.d[k])), network.stations):
+                inside[w] = (min(lo, inside.get(w, (lo, hi))[0]), max(hi, inside.get(w, (lo, hi))[1]))
+            for w, lo, hi in leg.dark(reach, network.stations):
+                in_lo, in_hi = inside.get(w, (hi, hi))
+                for piece in ((lo, min(hi, in_lo)), (max(lo, in_hi), hi)):
+                    if piece[1] > piece[0]:
+                        out[w]["left" if (side > 0) == forward.get(w, True) else "right"].append(piece)
+    return out
+
+
+def _tangent_edge(network: StreetGraph, leg: Leg, side: int, mouth: float,
+                  edge_of: Callable[[int, bool, int], float | None]) -> Edge:
+    """The leg's tangent edge on `side` (+1 its left; src/turning.py): its travel lane's edge where
+    its first piece past the junction's mouth begins - `edge_of(way, on its left, at its start (0)
+    or end (-1))`, in from the way, None where it has none - straight along the leg's direction
+    there and from the junction out."""
     line, s = leg.line(), min(mouth, leg.length)
     edge = 0.0
-    if k is not None:
+    for k in _past_mouth(leg, mouth, network):
         (way, i), (_way, j) = leg.steps[k], leg.steps[k + 1]
-        left, right = reader.lane_edges[way]
-        forward, at = j > i, 0 if j > i else -1
-        on_left = (side > 0) == forward              # the way's own left, where the leg's side is
-        edge = float(np.atleast_1d(left if on_left else -right)[at])
+        on_left = (side > 0) == (j > i)              # the way's own left, where the leg's side is
+        if (found := edge_of(way, on_left, 0 if j > i else -1)) is not None:
+            edge = found
+            break
     out = tangent(line, s)
     return Edge(_at(line, s, side * edge) - out * s, out, side)    # carried straight back to the junction
 
@@ -2012,7 +2387,9 @@ def two_way_bikeway(area: str, base: OsmChange, proposal: Proposal) -> tuple[Osm
     re-centred between their kerbs (_recentred) - and how much of each. With the proposal's
     `kerb_extensions` (on a `base` from
     existing_markings(kerb_extensions=True), whose crosswalks carry `crossing:kerb_extension`),
-    the kerbs are re-signed (_may_park) and each extension painted and posted (_extensions)."""
+    the kerbs are re-signed (_may_park) and each extension painted and posted (_extensions).
+    Where a corner's design turn crosses the track (_turned_across) traffic crosses it, as at a
+    driveway."""
     report: Counter[str] = Counter()
     kerb_extensions = proposal.kerb_extensions
     base = _recentred(area, base, report, proposal)
@@ -2047,15 +2424,17 @@ def two_way_bikeway(area: str, base: OsmChange, proposal: Proposal) -> tuple[Osm
         (design["length_m"][(design["route"] | design["painted"]) & ~design["applies"]] / FT_TO_M).sum())
     for side in ("left", "right"):
         report["kerbs parked (ft)"] += round(feet[applied[f"parking_{side}_ft"] > 0].sum())
-        report["kerbs hatched (ft)"] += round(feet[applied[f"shoulder_{side}_ft"] >= MIN_HATCH_FT].sum())
 
     # Writing it: each way's tags, split where traffic crosses a kerb (_tag_pieces), its stalls
     # laid along each kerb (_stall_layout).
     blocks = _blocks(network, kerbs, applied)
-    branches = layers["driveways"] + layers["parking_aisles"]
-    crossed = {w: {side: _openings(network.streets[w], network.lines[w], sign, kerbs, branches,
-                                   frame, report) for side, sign in (("left", 1), ("right", -1))}
-               for w in applied.index}
+    section = {row.Index: _section_tags(network.streets[row.Index]["tags"], row, proposal)
+               for row in applied.itertuples()}
+    for side in ("left", "right"):
+        report["kerbs hatched (ft)"] += round(sum(
+            feet[w] for w, tags in section.items() if kerb_section(tags, side).shoulder_m >= MIN_HATCH_FT * FT_TO_M))
+    turned = _turned_across(network, mouths, {w: way["tags"] for w, way in network.streets.items()} | section)
+    crossed = _crossed(world, applied.index, report, turned)
     stalls = _stall_layout(network, applied, crossed)
     for row in applied.itertuples():
         way, line = network.streets[row.Index], network.lines[row.Index]
@@ -2065,17 +2444,15 @@ def two_way_bikeway(area: str, base: OsmChange, proposal: Proposal) -> tuple[Osm
         parked = {side: s for side, s in (("left", 1), ("right", -1))
                   if getattr(row, f"parking_{side}_ft")}
         _tag_pieces(way, line, network, kerbs, layers, frame, report, ids, nodes, edits, created,
-                    _section_tags(way["tags"], row, proposal), parked=parked, crossed_at=crossed[row.Index],
+                    section[row.Index], parked=parked, crossed_at=crossed[row.Index],
                     stalls=stalls,
                     track=(near, far, sign) if row.track_ft else None,
                     need_ft=blocks[row.Index][0], least_m=blocks[row.Index][1],
                     inside=_merged(inside.get(row.Index, []), line.length), note=proposal.note)
-        # The restriped centre line, left-positive off the way: past the left kerb's spare - and
-        # the track and its buffer, where they are on the left - one lane in. Stop lines are laid
-        # from it.
-        left_spare = row.shoulder_left_ft + row.parking_left_ft + (
-            row.track_ft + row.buffer_ft if row.track_ft and near == "left" else 0.0)
-        centre_of[row.Index] = (line, 1, (row.width_ft / 2 - left_spare - LANE_FT) * FT_TO_M)
+        # The restriped centre line, left-positive off the way: past all the left kerb's section
+        # lays, one lane in. Stop lines are laid from it.
+        centre_of[row.Index] = (line, 1, row.width_ft / 2 * FT_TO_M
+                                - kerb_section(section[row.Index], "left").inside_m - LANE_FT * FT_TO_M)
 
     _track_ends(mouths, network, applied, frame, ids, nodes, created, report, proposal)
 
@@ -2158,6 +2535,7 @@ def write_changes(area: str, proposals: bool = True, into: Path = PROPOSALS_DIR)
     to `into`/<area>/; what each found, by file."""
     existing, found = existing_markings(area)
     existing = _recentred(area, existing, found)
+    stalls_today(area, existing, found)
     write_change(existing, into / area / "existing.osc")
     reports = {"existing": found}
     today = {key: radius for key, _name, radius in turns(area, existing)} if proposals else {}
@@ -2206,7 +2584,7 @@ def retagged(area: str, base: OsmChange, proposal: Proposal) -> tuple[OsmChange,
         if not rules and not lifted and not shoulders:
             continue
         tags |= shoulders
-        report["kerbs given a shoulder outside LANE_FT travel lanes"] += len(shoulders) // 2
+        report["kerbs given a shoulder outside LANE_FT travel lanes"] += list(shoulders.values()).count("yes")
         if lifted:
             report["kerbs re-signed: OSM no-parking with no reason, lifted (ft)"] += round(
                 len(lifted) * lengths[way["id"]] / FT_TO_M)
@@ -2247,16 +2625,14 @@ def retagged(area: str, base: OsmChange, proposal: Proposal) -> tuple[OsmChange,
             edits[marking["id"]] = WayChange(marking["id"], "modify", tuple(own[n] for n in marking["node_ids"]),
                                              _with_note(marking["tags"], proposal.note))
         report["painted areas moved out with the parking"] += 1
-    # Each kerb's shoulder as built after the retag, read from its tags as the reader lays it
-    # (kerb_section), and on the ways the proposal retags a track at the kerb: for _track_ends,
-    # which carries the track across each junction.
+    # On the ways the proposal retags a track at the kerb, the track as their tags lay it
+    # (kerb_section): for _track_ends, which carries it across each junction.
     rows = {}
     for way_id, way in network.streets.items():
         tags = edits[way_id].tags if way_id in edits else way["tags"]
         row = {"width_ft": carriageway_width_m(tags)[0] / FT_TO_M, "track_ft": 0.0}
         for side in ("left", "right"):
             kerb = kerb_section(tags, side)
-            row[f"shoulder_{side}_ft"] = kerb.shoulder_m / FT_TO_M
             if way_id in retagged_ids and tags.get(f"cycleway:{side}") == "track" and kerb.cycleway_at_kerb:
                 row |= {"track_ft": width_or_default(tags, f"cycleway:{side}:width", "cycleway")[0] / FT_TO_M,
                         "track_left": side == "left",
@@ -2279,21 +2655,31 @@ def retagged(area: str, base: OsmChange, proposal: Proposal) -> tuple[OsmChange,
 
 
 def _shoulders(tags: dict) -> dict:
-    """The `shoulder:<side>=yes` + `shoulder:<side>:width` (wiki Key:shoulder) that hold a way's
-    travel lanes at LANE_FT, as the two-way design's section does: each side's half of what its
-    lanes (lane_count) and the cycle lane, parking and shoulder its tags lay leave of its `width`,
-    to the inch, added to any shoulder it has. None where nothing is left, or where its tags say a
-    kerb has no shoulder (`shoulder:<side>=no`), as a piece inside a junction's do (_inside_junction)."""
-    if "no" in (sided(tags, "shoulder", side) for side in ("left", "right")):
+    """The `shoulder:<side>` tags (wiki Key:shoulder) that hold a way's travel lanes (lane_count) at
+    LANE_FT across its tagged `width` - the two-way design's (_section_tags) and a retag's
+    (retagged) alike: past the lanes and any cycleway at a kerb, each kerb's share of what is left
+    (_spare_share), less the cycle lane and parking its tags lay there - any of that past its share
+    out of the other kerb's - to the inch; `shoulder:<side>=no` where that is none, as at a kerb
+    with a cycleway at it, whose band runs out to the kerb as built (Reader.band). Nothing where
+    no `width` is tagged - OSM does not say how wide the street is, so not what is left of it -
+    where the lanes do not fit at LANE_FT, or where its tags say a kerb has no shoulder, as a piece
+    inside a junction's do (_inside_junction)."""
+    width_m = tagged_width(tags)
+    if width_m is None or "no" in (shoulder(tags, side) for side in ("left", "right")):
         return {}
     kerbs = {side: kerb_section(tags, side) for side in ("left", "right")}
-    left_m = carriageway_width_m(tags)[0] - lane_count(tags) * LANE_FT * FT_TO_M - sum(
-        k.cycleway_m + k.parking_m + k.shoulder_m for k in kerbs.values())
-    each_ft = math.floor(left_m / 2 / FT_TO_M * 12) / 12
-    if each_ft <= 0:
+    laid = {side: k.inside_m - k.shoulder_m for side, k in kerbs.items()}
+    spare_m = width_m - lane_count(tags) * LANE_FT * FT_TO_M - sum(
+        laid[side] for side, k in kerbs.items() if k.cycleway_at_kerb)
+    mine = {side: float(_spare_share(spare_m, False, kerbs[other].cycleway_at_kerb)) - laid[side]
+            for side, other in (("left", "right"), ("right", "left")) if not kerbs[side].cycleway_at_kerb}
+    if spare_m - sum(laid[side] for side in mine) < 0:
         return {}
-    return {key: value for side, kerb in kerbs.items() for key, value in (
-        (f"shoulder:{side}", "yes"), (f"shoulder:{side}:width", _ft(kerb.shoulder_m / FT_TO_M + each_ft)))}
+    inches = {side: math.floor(round((m + min(0.0, *(v for s, v in mine.items() if s != side), 0.0))
+                                     / FT_TO_M * 12, 6)) for side, m in mine.items()}
+    return {f"shoulder:{side}": "no" for side in kerbs} | {
+        key: value for side, n in inches.items() if n > 0
+        for key, value in ((f"shoulder:{side}", "yes"), (f"shoulder:{side}:width", _ft(n / 12)))}
 
 
 def _inside_m(tags: dict, side: str) -> float:
@@ -2304,8 +2690,22 @@ def _inside_m(tags: dict, side: str) -> float:
 
 
 def _proposed(area: str, proposal: Proposal) -> tuple[OsmChange, Counter[str]]:
-    """`proposal` laid on `area`'s existing conditions, with the curb extensions it asks for."""
+    """`proposal` laid on `area`'s existing conditions, with the curb extensions it asks for, then its
+    truck aprons and speed bars (_aprons, _speed_bars), each on the change so far."""
     base = existing_markings(area, kerb_extensions=proposal.kerb_extensions)[0]
+    report: Counter[str] = Counter()
     if proposal.retag:
-        return retagged(area, _recentred(area, base, Counter()), proposal)
-    return two_way_bikeway(area, base, proposal)
+        change, report = retagged(area, _recentred(area, base, Counter()), proposal)
+    elif proposal.ways:
+        change, report = two_way_bikeway(area, base, proposal)
+    else:
+        change = _recentred(area, base, Counter())
+    ids = _ids_below(change)
+    if proposal.truck_aprons:
+        nodes, ways = _aprons(area, change, ids, report, proposal.truck_aprons)
+        change = OsmChange((*change.nodes, *nodes), (*change.ways, *ways))
+    if proposal.speed_reduction:
+        nodes, ways = _speed_bars(area, change, ids, report, proposal.speed_reduction)
+        by_id = {w.id: w for w in change.ways}
+        change = OsmChange((*change.nodes, *nodes), tuple({**by_id, **{w.id: w for w in ways}}.values()))
+    return change, report

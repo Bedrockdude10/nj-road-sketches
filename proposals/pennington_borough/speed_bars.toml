@@ -1,0 +1,8 @@
+# A proposal: the treatments it lays on existing conditions, on the ways it chooses by their tags.
+# src/osm_osc.py:_speed_bars tags `traffic_calming=markings` on each approach to a drop in `maxspeed`
+# along the `ways` it chooses, drawn as optical speed bars. Nothing else changes: Rt 31 keeps its
+# 12 ft lanes, for its buses and trucks. It writes speed_bars.osc beside this file.
+note = "Proposal: optical speed bars where NJ 31's speed limit drops into Pennington (src/osm_osc.py:_speed_bars). Not a survey."
+
+[speed_reduction]
+ways = { ref = "NJ 31" }

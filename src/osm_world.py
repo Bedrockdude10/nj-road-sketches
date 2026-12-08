@@ -5,7 +5,9 @@ Everything drawn is something OSM maps, placed where OSM puts it:
   carriageway   a street's `area:highway` polygons where it has them - the street as built -
                 else half each way's `width` either side of it. Every marking below is laid from
                 the way's `width` (the way runs down the middle of its carriageway), never from a
-                kerb, and then kept on that surface: paint stops at the kerb
+                kerb, and then kept on that surface: paint stops at the kerb. The band at the kerb
+                - a shoulder's hatching, a cycle lane's green - runs on out to the kerb as built,
+                taking up whatever `width` leaves there, so the lanes hold their widths
   bike lanes    `cycleway[:<side>]=lane|track`, a band of `cycleway:<side>:width` inside that
                 edge - green where `cycleway:<side>:surface:colour=green`, in skip bars with
                 dotted edges where `cycleway:<side>:crossing:markings=dashes` - then
@@ -13,26 +15,31 @@ Everything drawn is something OSM maps, placed where OSM puts it:
                 where `cycleway:<side>:separation:*=flex_post|bollard`;
                 `cycleway:<side>:oneway=no` adds the dashed yellow divider down its middle;
                 a `lane` (not a `track`) gets MUTCD's bicycle symbol and arrow at the start of
-                each block (_Reader.markings_all)
-  shoulder      `shoulder:<side>=yes`, `shoulder:<side>:width` at the edge; where
+                each block (Reader.markings_all)
+  shoulder      `shoulder=both|left|right|yes`, or `shoulder:<side>=yes`; `:width` at the edge; where
                 `shoulder:<side>:markings=hatched` (a project convention), hatched from its inner
-                line out to its street's own `area:highway` edge - everything the kerb as built
-                leaves outside the markings; not hatched (a driveway), its lane edge dotted;
-                `shoulder:<side>:markings=no`, nothing
+                line out to the kerb as built; its edge line solid where untagged, dotted where
+                `dotted` (a driveway), none where `hatched` or `no`
   parking      `parking:<side>=lane`, an edge line `parking:<side>:width` inside that edge;
                 where `parking:<side>:markings=yes`, its `parking:<side>:capacity` stalls marked,
                 in equal stalls along each run of parked pieces joined end to end
                 `street_side` bays paved beside the carriageway, `on_kerb` parking on the
-                pavement beyond it, `half_on_kerb` half on each (_Reader.street_parking)
+                pavement beyond it, `half_on_kerb` half on each (Reader.street_parking)
   lane lines    white where two `lanes` running the same way meet, the travel way shared
                 equally among all of them unless `width:lanes` places them; broken, solid where
-                `change:lanes` keeps traffic from crossing; none where `lane_markings=no`
+                `change:lanes` keeps traffic from crossing; none where `lane_markings=no`;
+                each ends at the stop bar of the lanes beside it (Reader.on_carriageway)
   centre line   two-way ways with 2+ lanes, or with `overtaking*` or `lane_markings=yes` tagged
                 (has_centre_line), unless `lane_markings=no` - so where it stops is
-                where the way is split and tagged, never decided here. Double yellow where
-                `overtaking[:forward|:backward]=no`, dashed where `=yes` or untagged. Where the
+                where the way is split and tagged, never decided here, but it ends at a stop bar
+                (Reader.on_carriageway). It never jumps where the way is split: it tapers to the
+                next piece's (Reader.stripe_centres). Double yellow where
+                `overtaking[:forward|:backward]=no`, dashed where `=yes`; untagged, double yellow
+                within a taper length (taper_rate) of a yellow flush median (MUTCD 3B.10,
+                Reader.stripe_centres), dashed elsewhere; where it runs into a flush median's
+                tip (Reader.stripe_centres). Where the
                 backward lanes meet the forward ones - the lanes equal, or as `width:lanes` has
-                them, so off the way beside a turn lane - see _Reader.cross_section
+                them, so off the way beside a turn lane - see Reader.cross_section
   cycle crossings `highway=cycleway` + `cycleway=crossing` ways: a band of their `width`, green
                 where `surface:colour=green`; where `crossing:markings=dashes`, edged in
                 CROSSBIKE_DASH_M dots and the green in skip bars of the same pattern; a dashed
@@ -43,12 +50,12 @@ Everything drawn is something OSM maps, placed where OSM puts it:
                 carriageway only: two edge lines for `lines`/`dashes`/`dots`, bars for `zebra`,
                 both for `ladder`; any other kind - `yes` among them - drawn as zebra and counted;
                 none of it on a solid area, which is painted over it (a curb extension)
-  markings      `road_marking=stop_line` bars (STOP_BAR_M wide), none on a solid area, `road_marking=restriction`
+  markings      `road_marking=stop_line` bars (STOP_BAR_M wide) across the lanes they cover, none on a solid area, `road_marking=restriction`
                 hatched areas - filled solid in their `colour`, edged white, where
                 `pattern=solid` (a painted curb extension); neither on a bikeway, lane or buffer
   lane arrows   `turn:lanes[:forward|:backward]`: in each lane, MUTCD's arrow for its `left`,
                 `through` and `right` - two to a run of ways with the same indications up to a
-                junction, one at each end, held clear of what crosses the lane (_Reader.markings_all)
+                junction, one at each end, held clear of what crosses the lane (Reader.markings_all)
   transitions   a `placement=transition` way (wiki Key:placement) interpolates every width of
                 its section from the piece before to the piece after, on an S-curve; every
                 other way's layout is constant along it, as its tags are
@@ -57,7 +64,7 @@ Everything drawn is something OSM maps, placed where OSM puts it:
   paved ground  driveways, parking aisles, `amenity=parking` areas and `highway=*` areas
                 (src/sources/osm_context.py:is_highway_area) - except `parking=lane`
                 areas, which are on the carriageway and drawn as their marked outline - and
-                a lowered kerb's driveway mouth (_Reader.mouths), and any mapped driveway
+                a lowered kerb's driveway mouth (Reader.mouths), and any mapped driveway
                 surface (`area:highway=service` + `service=driveway`)
   buildings     their footprints, at `height` / `building:levels`
   surface       a street, its `area:highway`, paved ground or an unpaved path is drawn in its
@@ -96,7 +103,7 @@ from shapely.ops import linemerge, nearest_points, split, substring
 
 from src.sources.osm_change import OsmChange, load_change
 from src.sources.osm_context import SNAPSHOT_AREAS, osm_layers
-from src.standards import FIGURES, TO_SI, si
+from src.standards import FIGURES, TO_SI, in_unit, si
 from src.turning import Edge
 from src.turning import centre as edges_meet
 
@@ -131,12 +138,13 @@ DEFAULT_WIDTHS_M = {"lane": si("lane.width"), "service": si("default_width.servi
 DEFAULT_BUILDING_HEIGHT_M = si("building.default_height")
 # A kerb's reveal above the gutter by `kerb=*`, where `kerb:height` is absent; a curb ramp's.
 KERB_HEIGHT_M = {"raised": si("kerb.raised"), "regular": si("kerb.raised"), "rolled": si("kerb.rolled"),
-                 "lowered": si("kerb.lowered"), "flush": si("kerb.flush")}
+                 "lowered": si("kerb.lowered"), "flush": si("kerb.flush"), "apron": si("kerb.apron")}
 RAMP_HEIGHT_M = si("kerb.ramp")
 TACTILE_DEPTH_M, RAMP_WIDTH_M = si("tactile.depth"), si("tactile.width")
 SIGNAL_CLEARANCE_M = si("signal.clearance")
 STATION_STEP_M, CHUNK_M = si("numerical.station_step"), si("numerical.chunk")
 CENTRE_PAIR_OFFSET_M = si("line.double_offset")
+LINE_M = si("line.width")
 DASH_M, DASH_CYCLE_M = si("line.dash"), si("line.dash_cycle")
 STOP_BAR_M = si("stop_line.width")
 BOLLARD_SPACING_M = si("bollard.spacing")
@@ -155,7 +163,7 @@ SEARCH_STEP_M = si("numerical.search_step")
 HATCH_COLOURS = ("yellow", "blue")
 FILL_COLOURS = ("tan",)
 # EVERY PAINT CHANNEL, and how it is drawn - the one table: the reader writes them and keeps them
-# on the street (_Reader.on_carriageway), and the world JSON carries the table to
+# on the street (Reader.on_carriageway), and the world JSON carries the table to
 # scripts/blender/blender_scene.py, which draws each channel by it. (kind, paint, width figure):
 # a `line` is a stripe along each polyline and a `stroke` one between a line's two ends, at the
 # stripe layer; a `fill` is coloured pavement under the stripes; a `mark` a symbol, on them.
@@ -177,6 +185,7 @@ PAINT = {
     "cycle_crossing_surface_polygons": ("fill", "green", None),
     "turn_box_surface_polygons": ("fill", "green", None),
     **{f"{c}_fill_polygons": ("fill", c, None) for c in FILL_COLOURS},
+    "speed_reduction_polygons": ("mark", "white", None),
     "bike_lane_symbol_polygons": ("mark", "white", None),
     "lane_arrow_polygons": ("mark", "white", None),
 }
@@ -184,7 +193,8 @@ PAINT = {
 # carried to Blender the same way. A street's surface is `pavement_<material>` but for asphalt.
 SURFACES = {"pavement": ("asphalt", "road"),
             **{f"pavement_{m}": (m, "road") for m in ("concrete", "gravel", "dirt")},
-            "sidewalks": ("concrete", "kerb"), "sidewalks_asphalt": ("asphalt", "kerb")}
+            "sidewalks": ("concrete", "kerb"), "sidewalks_asphalt": ("asphalt", "kerb"),
+            "truck_aprons": ("concrete", "apron")}
 # Parking restrictions that forbid parking in a bay (wiki Street parking, "Restrictions").
 PROHIBITIONS = ("no_parking", "no_standing", "no_stopping")
 # Street parking positions off the carriageway (wiki Street_parking, "Parking position").
@@ -213,6 +223,39 @@ def sided(tags: dict, key: str, side: str, rest: str = "") -> str | None:
     return tags.get(f"{key}:{side}{rest}") or tags.get(f"{key}:both{rest}")
 
 
+def shoulder(tags: dict, side: str) -> str | None:
+    """Whether `side` ("left"/"right", in the way's drawing direction) has a shoulder: "yes", "no",
+    or None where nothing says (wiki Key:shoulder, standards.toml [tag.shoulder]). A sided key
+    (`shoulder:<side>`, else `shoulder:both`) is the most specific and wins. The bare `shoulder`
+    says both sides, one side, or neither; a generic `yes` is both sides on a two-way way, and on a
+    oneway only the side traffic keeps to (right for `oneway=yes`, left for `-1`), the other unsaid."""
+    found = sided(tags, "shoulder", side)
+    if found in ("yes", "no"):
+        return found
+    key = tags.get("shoulder")
+    if key == "both":
+        return "yes"
+    if key in ("left", "right"):
+        return "yes" if key == side else "no"
+    if key == "no":
+        return "no"
+    if key == "yes":
+        oneway = tags.get("oneway")
+        if oneway == "yes":
+            return "yes" if side == "right" else None
+        if oneway == "-1":
+            return "yes" if side == "left" else None
+        return "yes"
+    return None
+
+
+def shoulder_width(tags: dict, side: str) -> float | None:
+    """`side`'s shoulder width in metres as tagged: `shoulder:<side>:width` (else
+    `shoulder:both:width`), else a bare `shoulder:width` for both sides. None where OSM says nothing."""
+    found = width_m(sided(tags, "shoulder", side, ":width"))
+    return found if found is not None else width_m(tags.get("shoulder:width"))
+
+
 def is_oneway(tags: dict) -> bool:
     return tags.get("oneway") in ("yes", "-1")
 
@@ -220,6 +263,13 @@ def is_oneway(tags: dict) -> bool:
 def tagged_width(tags: dict) -> float | None:
     """A way's kerb-to-kerb width as OSM tags it: `width`, else `width:carriageway`."""
     return width_m(tags.get("width")) or width_m(tags.get("width:carriageway"))
+
+
+def _tagged_half(tags: dict) -> float | None:
+    """Half a neighbour's tagged width, or None where it tags none (an untagged width is the
+    section summed - wider where parking is - not a measurement, so it does not taper)."""
+    width = tagged_width(tags)
+    return width / 2 if width else None
 
 
 def width_or_default(tags: dict, key: str, default: str) -> tuple[float, bool]:
@@ -308,9 +358,17 @@ def vertex_stations(line: LineString | np.ndarray) -> np.ndarray:
     return np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))])
 
 
+def street_of(tags: dict) -> str | None:
+    """Which street a way is part of: its `name`, else its `ref` (NJ 31 through Pennington has only a
+    `ref`, and every piece it is split into is the one street); None for a way with neither. The one
+    answer: everything that asks which street a way is, asks this."""
+    return tags.get("name") or tags.get("ref")
+
+
 def street_key(way: dict) -> str:
-    """Which street a way is part of: its name, else the way itself."""
-    return way["tags"].get("name") or f"way {way['id']}"
+    """street_of as a key, else the way itself: for what must tell two unnamed streets apart (a
+    junction's legs, whose kerb a kerb is)."""
+    return street_of(way["tags"]) or f"way {way['id']}"
 
 
 @dataclasses.dataclass(eq=False)
@@ -392,18 +450,23 @@ class StreetGraph:
 
     def onward(self, way_id: int, end: int) -> tuple[int, int] | None:
         """The way that carries `way_id` on past its `end` (0 or -1), and its own end there (0 or
-        -1): the one other way of the same street ending there (through a junction), else the one
-        other carriageway at a node no third one touches - a street that changes its name there,
-        or two unnamed pieces of one. None where neither is."""
+        -1): the one other way of the same street ending there (through a junction) - one `name`,
+        or one `ref` where unnamed (a state route mapped by its number alone) - else the one other
+        carriageway at a node no third one touches - a street that changes its name there, or two
+        unnamed pieces of one; to a street, a driveway or other non-street there is no third. None
+        where neither is."""
         way = self.ways[way_id]
-        node, name = way["node_ids"][end], way["tags"].get("name")
+        node, street = way["node_ids"][end], street_of(way["tags"])
         at_end = [(o, 0 if i == 0 else -1) for o, i in self.on_node[node]
                   if o != way_id and i in (0, len(self.ways[o]["node_ids"]) - 1)]
-        same = [(o, e) for o, e in at_end if name and self.ways[o]["tags"].get("name") == name]
+        same = [(o, e) for o, e in at_end if street and street_of(self.ways[o]["tags"]) == street]
         if len(same) == 1:
             return same[0]
-        if len({o for o, _i in self.on_node[node] if o != way_id}) == 1 and at_end:
-            return at_end[0]
+        others = {o for o, _i in self.on_node[node] if o != way_id
+                  and (o in self.streets or way_id not in self.streets)}
+        carried = [(o, e) for o, e in at_end if o in others]
+        if len(others) == 1 and carried:
+            return carried[0]
         return None
 
     def beyond(self, way_id: int) -> tuple[tuple[float, float] | None, tuple[float, float] | None]:
@@ -559,7 +622,7 @@ class Stations:
         return self.at(offsets)[part].tolist()
 
 
-class _Reader:
+class Reader:
     def __init__(self, frame: LocalFrame, areas: dict[str | None, list[Polygon]], graph: StreetGraph):
         self.frame = frame
         self.graph = graph
@@ -573,9 +636,15 @@ class _Reader:
         self.filled: dict[str, list[Polygon]] = defaultdict(list)
         self.parking: list[dict] = []        # marked parking lanes, piece by piece: stall_all draws them
         self.parked: list[Polygon] = []      # every strip a car may stand in, marked or not
-        self.bikeway: list[Polygon] = []     # every bikeway's lane and buffer, green or not, dotted or not
-        # each way's travel lanes' outer edges, signed offsets (left positive) at its Stations
-        self.lane_edges: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        # every bikeway's lane and buffer along a street, green or not, dotted or not; whether it is a
+        # track (`cycleway=track`, wiki: separated from the road), and whether traffic crosses it there
+        # (`cycleway:<side>:crossing:markings=dashes`)
+        self.bike_along: list[tuple[Polygon, bool, bool]] = []
+        self.bike_crossings: list[Polygon] = []   # every cycle crossing and turn box: traffic drives across it
+        # each way's lane boundaries, signed offsets (left positive) at its Stations: every lane's left
+        # edge, lanes counted left to right, then the last lane's right edge
+        self.lane_bounds: dict[int, list[np.ndarray]] = {}
+        self.aprons: list[Polygon] = []      # each truck apron's outline (kerb): cut out of the paint
         self._way: dict = {}                 # the way being drawn
         # Each named street's centrelines and widest carriageway: what its hatching is struck along.
         self.street_lines: dict[str, list[LineString]] = defaultdict(list)
@@ -584,6 +653,10 @@ class _Reader:
         self.crosswalk_bands: list[BaseGeometry] = []   # kept clear of other paint (on_carriageway)
         self.turn_boxes: list[Polygon] = []              # likewise, bar their own markings
         self.stop_bars: list[BaseGeometry] = []          # what a lane's arrows are held clear of
+        # each laid stop bar's hold (Held): what the centre and lane lines end at
+        self.held: list[Held] = []
+        # centre lines, deferred until all are read (stripe_centres)
+        self.centres: list[tuple[tuple[int, str | None, bool], dict, LineString]] = []
         self.turns: list[dict] = []          # turn:lanes, piece by piece: markings_all draws them
         self.bike_lanes: list[dict] = []     # cycleway=lane, piece by piece: markings_all draws them
         # Per road way: (id, street, {channel: (first, end) index of its paint}, carried across)
@@ -601,6 +674,11 @@ class _Reader:
         found, from_osm = width_or_default(tags, key, default)
         self.stats[f"{default} width {'from OSM' if from_osm else 'DEFAULTED'}"] += 1
         return found
+
+    def shoulder_m(self, tags: dict, side: str) -> float:
+        found = shoulder_width(tags, side)
+        self.stats[f"shoulder width {'from OSM' if found is not None else 'DEFAULTED'}"] += 1
+        return DEFAULT_WIDTHS_M["shoulder"] if found is None else found
 
     def transition(self, way: dict) -> tuple[dict, dict, float, float] | None:
         """For a `placement=transition` way (wiki Key:placement: the street's layout changes along
@@ -624,8 +702,7 @@ class _Reader:
                 flipped ^= (other_end == 0) == (at == 0)
                 tags = self.graph.ways[other]["tags"]
                 if tags.get("placement") != "transition":
-                    ends.append({_flip(k): v for k, v in tags.items()} | {"_reversed": "yes"}
-                                if flipped else dict(tags))
+                    ends.append(self._seen_from(tags, flipped))
                     break
                 walked += self.graph.lines[other].length
                 current, at = other, -1 if other_end == 0 else 0
@@ -635,12 +712,38 @@ class _Reader:
             return None
         return ends[0], ends[1], lengths[0], lengths[0] + self.graph.lines[way["id"]].length + lengths[1]
 
+    def _seen_from(self, tags: dict, turned: bool) -> dict:
+        """A piece's tags as seen from the way being drawn: its left and right swapped where `turned`
+        (the two pieces start, or both end, at the shared node), with `_reversed` marking that."""
+        return {_flip(k): v for k, v in tags.items()} | {"_reversed": "yes"} if turned else dict(tags)
+
     def along(self, own: float, theirs, stations: Stations) -> np.ndarray:
         """`own` at every station - a way's layout is constant along it, as its tags are - except
         on a `placement=transition` way, where each value runs from the piece before's
-        (`theirs(tags)`) to the piece after's on an S-curve along the transition run."""
+        (`theirs(tags)`) to the piece after's on an S-curve along the transition run. On any other
+        way a width never steps where the way is split: within half a taper (taper_rate; MUTCD 2009
+        3B.10 03) of an end that the same street carries on from - not at a junction, nor into a
+        transition way - it shifts straight to the midpoint of the two values. A width tapers only
+        where both pieces have the feature (a carriageway: both tag `width`; parking: parked the same
+        way); a feature's untagged width is its default."""
         out = np.full(len(stations.s), own, dtype=float)
         if self._transition is None:
+            way_id, length = self._way["id"], stations.s[-1]
+            for end in (0, -1):
+                on = self.graph.onward(way_id, end)
+                if on is None or self.graph.ways[on[0]]["tags"].get("placement") == "transition":
+                    continue
+                if self.graph.ways[way_id]["node_ids"][end] in self.graph.junctions:
+                    continue
+                other, other_end = on
+                there = theirs(self._seen_from(self.graph.ways[other]["tags"], (other_end == 0) == (end == 0)))
+                if there is None or abs(there - own) < 1e-9:
+                    continue
+                half = min(abs(there - own) / 2 / taper_rate(self._way["tags"]), length / 2)
+                if half <= 0:
+                    continue
+                d = stations.s if end == 0 else length - stations.s
+                out += ((own + there) / 2 - own) * np.clip(1 - d / half, 0, 1)
             return out
         before, after, start, run = self._transition
         a, b = theirs(before), theirs(after)
@@ -650,9 +753,12 @@ class _Reader:
             out[:] = a + (b - a) * ease((start + stations.s) / run)
         return out
 
-    def eased(self, tags: dict, key: str, default: str, stations: Stations) -> np.ndarray:
-        """A width tag's value (else its default) at every station, eased into the neighbours'."""
-        return self.along(self.width(tags, key, default), lambda t: width_m(t.get(key)), stations)
+    def eased(self, tags: dict, key: str, default: str, stations: Stations, has) -> np.ndarray:
+        """A width tag's value (else its default) at every station, eased into the neighbours' where
+        `has(tags)` says the neighbour has the feature at all (along: a width never steps where a way
+        is split, and an untagged neighbour width is its default)."""
+        return self.along(self.width(tags, key, default),
+                          lambda t: width_or_default(t, key, default)[0] if has(t) else None, stations)
 
     def drawn_at(self, node: int) -> list[tuple[int, int]]:
         """(way, index) of each road drawn (road) through `node`."""
@@ -676,26 +782,26 @@ class _Reader:
         # The way runs down the middle of its carriageway (wiki Key:placement, the default), so
         # its edges are half its `width` either side, and every marking is laid from them.
         half = self.along(self.carriageway_width(tags) / 2,
-                          lambda t: (tagged_width(t) or 0) / 2 or None, stations)
+                          lambda t: _tagged_half(t) if tagged_width(tags) is not None else None, stations)
         edges = {"left": half, "right": half}
         surface = stations.strips(-half, half)
-        if tags.get("name") not in self.areas or tags.get("highway") == "service":
-            # where its street is mapped, the area is the pavement
+        street = street_of(tags)
+        if self.own_surface(street) is None or tags.get("highway") == "service":
+            # where its street's own area is mapped (own_surface), the area is the pavement
             self.out[_pavement_key(tags)] += surface
-        if tags.get("name"):
-            self.street_lines[tags["name"]].append(line)
-            self.street_mph[tags["name"]] = max(self.street_mph[tags["name"]], _mph(tags.get("maxspeed")))
-            self.street_width[tags["name"]] = max(self.street_width[tags["name"]],
-                                                  carriageway_width_m(tags)[0])
+        if street is not None:
+            self.street_lines[street].append(line)
+            self.street_mph[street] = max(self.street_mph[street], _mph(tags.get("maxspeed")))
+            self.street_width[street] = max(self.street_width[street], carriageway_width_m(tags)[0])
         self.road_surfaces[way["id"]] = [Polygon(ring) for ring in surface]
         self.edges[way["id"]] = (stations, half, half)
         marks = {key: len(self.out[key]) for key in PAINT}
         centre = self.cross_section(tags, line, stations, edges)
-        if has_centre_line(tags):
-            self.stripe_centre(tags, centre)
         carried = any(k.startswith("cycleway:") and k.endswith(":crossing:markings") and v == "dashes"
                       for k, v in tags.items())
-        self.paint_of.append((way["id"], tags.get("name"),
+        if has_centre_line(tags):
+            self.stripe_centre(tags, centre, (way["id"], street_of(tags), carried))
+        self.paint_of.append((way["id"], street_of(tags),
                               {key: (marks[key], len(self.out[key])) for key in PAINT}, carried))
 
     def cross_section(self, tags: dict, line: LineString, stations: Stations,
@@ -715,16 +821,17 @@ class _Reader:
         backward = backward_lanes(tags, lanes)
         if len(widths) != lanes or None in widths:
             left, right = (self.kerbside(tags, stations, side, edges[side]) for side in ("left", "right"))
-            self.lane_edges[self._way["id"]] = (left, -right)
-            if lanes < 1:
-                return line
             # Every lane shares the travel way equally - nothing says otherwise without
             # `width:lanes` - so a two-way way's centre line is where its backward lanes meet its
             # forward ones: off the way where more run one way than the other (a turn lane), or
             # where the two sides' kerbside features differ. Lane j's left edge, counting lanes left
-            # to right from 0; the last lane's right edge is `every[lanes]`.
+            # to right from 0; the last lane's right edge is `every[n]`. Untagged, n is lane_count's.
+            n = lanes or lane_count(tags)
+            every = [left - j * (left + right) / n for j in range(n + 1)]
+            self.lane_bounds[self._way["id"]] = every
+            if lanes < 1:
+                return line
             oneway = is_oneway(tags)
-            every = [left - j * (left + right) / lanes for j in range(lanes + 1)]
             self.lane_lines(tags, stations, lanes, backward,
                             {j: every[j] for j in range(1, lanes) if oneway or j != backward})
             self.turn_lanes(tags, stations, lanes, backward, every)
@@ -742,7 +849,9 @@ class _Reader:
         sign = 1 if anchor == "left" else -1
         inner = self.kerbside(tags, stations, anchor, edges[anchor])
         lane_edge = inner - sum(widths)
-        self.lane_edges[self._way["id"]] = (inner, lane_edge) if anchor == "left" else (-lane_edge, -inner)
+        leftmost = sign * inner + (sum(widths) if anchor == "right" else 0)
+        lefts = [leftmost - sum(widths[:j]) for j in range(lanes + 1)]   # each lane's left edge
+        self.lane_bounds[self._way["id"]] = lefts
         outer = lane_edge
         if sided(tags, "parking", far) == "lane":
             outer = lane_edge - self.parking_depth(tags, far, stations)
@@ -751,23 +860,10 @@ class _Reader:
         self.kerbside(tags, stations, far, edges[far], parking=False,
                       shoulder_from=None if has_cycleway(tags, far) else -outer)
         near = widths[:backward] if anchor == "left" else widths[backward:]
-        leftmost = sign * inner + (sum(widths) if anchor == "right" else 0)
-        lefts = [leftmost - sum(widths[:j]) for j in range(lanes + 1)]   # each lane's left edge
         self.lane_lines(tags, stations, lanes, backward,
                         {j: lefts[j] for j in range(1, lanes)
                          if is_oneway(tags) or j != backward})
         self.turn_lanes(tags, stations, lanes, backward, lefts)
-        # Each side's lane edge, where nothing else marks it: a hatched shoulder's outline and a
-        # parking lane's edge already do, and a track's buffer line does. That leaves a shoulder
-        # whose hatching breaks where traffic crosses the kerb - the edge line is maintained across
-        # a driveway (MUTCD 3B.11(09)), dotted as through a conflict area (3B.11(10)), so a solid
-        # line is never mistaken for a parking lane's or a hatched area's edge.
-        for side, edge_at in ((anchor, inner), (far, inner - sum(widths))):
-            marked = (tags.get(f"shoulder:{side}:markings") in ("hatched", "no") or has_cycleway(tags, side)
-                      or sided(tags, "parking", side) == "lane")
-            if not marked and sided(tags, "shoulder", side) == "yes":
-                self.out["lane_narrowing_edge_lines"] += _dotted(LineString(stations.line(sign * edge_at)))
-                self.stats["lane edge lines carried across an opening (pieces)"] += 1
         self.stats["cross-section laid by width:lanes (ways)"] += 1
         return LineString(stations.line(sign * (inner - sum(near))))
 
@@ -777,46 +873,58 @@ class _Reader:
         parking lane, edge inward, and return the travel way's edge on that side. The shoulder's
         inner line is `shoulder_from` where given (cross_section's far side), else its width in."""
         sign = 1 if side == "left" else -1
+        # Every band is laid from `width`'s edge inward, so the lanes hold their widths; the one at
+        # the kerb runs on out to the kerb as built (Reader.band). Parking off the carriageway
+        # stands between the section and the kerb, so then no band is at it.
+        at_kerb = sided(tags, "parking", side) not in OFF_CARRIAGEWAY
         edge = self.street_parking(tags, side, stations, edge)
-        if sided(tags, "shoulder", side) == "yes":
+        if shoulder(tags, side) == "yes":
             # A shoulder at the edge (wiki Key:shoulder), `shoulder:<side>:width` wide; hatched
             # where `shoulder:<side>:markings=hatched` - a project convention, as OSM has no tag
             # for painted hatching along a way.
             inner = (shoulder_from if shoulder_from is not None
-                     else edge - self.eased(tags, f"shoulder:{side}:width", "shoulder", stations))
-            if tags.get(f"shoulder:{side}:markings") == "hatched":
-                # A shoulder runs to the edge of the street as built: from its inner line out to
-                # wherever its own street's `area:highway` ends - the kerb - so whatever is left
-                # outside every marking is hatched. Cast out a full carriageway width, which
-                # reaches past any kerb of this street; without an area, to `width`'s edge.
-                own = self.own_surface(tags.get("name"))
-                reach = edge + carriageway_width_m(tags)[0] if own is not None else edge
-                for ring in stations.strips(sign * inner, sign * reach):
-                    band = Polygon(ring).buffer(0)
-                    for part in _polygons(band.intersection(own) if own is not None else band):
-                        self.hatched.append((part, tags.get("name")))
-            edge = inner
+                     else edge - self.along(self.shoulder_m(tags, side), lambda t: (
+                         None if shoulder(t, side) != "yes" else
+                         DEFAULT_WIDTHS_M["shoulder"] if (w := shoulder_width(t, side)) is None else w), stations))
+            markings = tags.get(f"shoulder:{side}:markings")
+            if markings == "hatched":
+                self.hatched += [(part, street_of(tags))
+                                 for part in self.band(tags, stations, side, inner, edge, at_kerb)]
+            # The shoulder's inner line is its edge line: solid unless `markings` says otherwise. A
+            # driveway opening is `dotted`, as the MUTCD keeps the edge line across a driveway
+            # (3B.11(09)) and dots it through a conflict area (3B.11(10)); project convention. Where
+            # `hatched` or `no`, none: the hatching's outline is the line.
+            if markings not in ("hatched", "no"):
+                edge_line = LineString(stations.line(sign * inner))
+                self.out["lane_narrowing_edge_lines"] += (_dotted(edge_line) if markings == "dotted"
+                                                          else line_parts(edge_line))
+                self.stats["shoulder edge lines drawn (sides)"] += 1
+            edge, at_kerb = inner, False
         section = kerb_section(tags, side)
         parked = parking and section.parking_m > 0
         if parked and section.cycleway_m and not section.cycleway_at_kerb:
-            edge, parked = self.parking_lane(tags, side, stations, edge), False
+            edge, parked, at_kerb = self.parking_lane(tags, side, stations, edge), False, False
         if section.cycleway_m:
-            inner = edge - self.eased(tags, f"cycleway:{side}:width", "cycleway", stations)
+            inner = edge - self.eased(tags, f"cycleway:{side}:width", "cycleway", stations,
+                                      lambda t: has_cycleway(t, side))
             green = tags.get(f"cycleway:{side}:surface:colour") == "green"
             crossed = tags.get(f"cycleway:{side}:crossing:markings") == "dashes"
             edge_line = LineString(stations.line(sign * inner))
-            self.bikeway += [Polygon(ring) for ring in stations.strips(sign * inner, sign * edge)]
+            track = cycleway(tags, side) == "track"
+            lane = self.band(tags, stations, side, inner, edge, at_kerb)
+            self.bike_along += [(part, track, crossed) for part in lane]
             if crossed:
                 # Where traffic crosses the track the green is skipped and the edge dotted, in
-                # the dotted line's pattern (MUTCD IA-14, as cited).
+                # the dotted line's pattern (MUTCD IA-14, as cited): bars across the whole lane,
+                # cut from its band.
                 if green:
-                    self.out["bike_lane_surface_polygons"] += _skip_bars(
-                        LineString(stations.line(sign * (edge + inner) / 2)),
-                        float(np.mean(edge - inner)) / 2)
+                    bars = _union(_skip_bars(LineString(stations.line(sign * (edge + inner) / 2)),
+                                             carriageway_width_m(tags)[0]))
+                    self.out["bike_lane_surface_polygons"] += _rings(unary_union(lane).intersection(bars))
                 self.out["bike_lane_edge_lines"] += _dotted(edge_line)
             else:
                 if green:
-                    self.out["bike_lane_surface_polygons"] += stations.strips(sign * inner, sign * edge)
+                    self.out["bike_lane_surface_polygons"] += [ring for part in lane for ring in _rings(part)]
                 self.out["bike_lane_edge_lines"] += line_parts(edge_line)
             if tags.get(f"cycleway:{side}:oneway") == "no":
                 self.out["bike_lane_contraflow_lines"] += _dashes(
@@ -832,13 +940,28 @@ class _Reader:
                     posts = LineString(stations.line(sign * (edge - buffer / 2)))
                     self.out["props"] += [_bollard(posts.interpolate(at).coords[0])
                                           for at in np.arange(BOLLARD_SPACING_M / 2, posts.length, BOLLARD_SPACING_M)]
-                self.bikeway += [Polygon(ring) for ring in stations.strips(sign * (edge - buffer), sign * edge)]
+                self.bike_along += [(Polygon(ring), track, crossed) for ring in stations.strips(sign * (edge - buffer), sign * edge)]
                 edge = edge - buffer
                 buffer_line = LineString(stations.line(sign * edge))
                 self.out["bike_lane_edge_lines"] += _dotted(buffer_line) if crossed else line_parts(buffer_line)
         if parked:
             edge = self.parking_lane(tags, side, stations, edge)
         return edge
+
+    def band(self, tags: dict, stations: Stations, side: str, inner: np.ndarray, edge: np.ndarray,
+             at_kerb: bool) -> list[Polygon]:
+        """`side`'s band from `inner` out to `edge`. At the kerb it runs to the street as built
+        instead: out to wherever its own street's `area:highway` ends, so whatever `width` leaves
+        between the section and the kerb is the kerbmost band's, and none of it overhangs the
+        kerb. Cast out a full carriageway width, which reaches past any kerb of this street;
+        without an area, to `edge`."""
+        sign = 1 if side == "left" else -1
+        own = self.own_surface(street_of(tags)) if at_kerb else None
+        if own is None:
+            return [Polygon(ring) for ring in stations.strips(sign * inner, sign * edge)]
+        reach = edge + carriageway_width_m(tags)[0]
+        return [part for ring in stations.strips(sign * inner, sign * reach)
+                for part in _polygons(Polygon(ring).buffer(0).intersection(own))]
 
     def parking_lane(self, tags: dict, side: str, stations: Stations, edge: np.ndarray) -> np.ndarray:
         """A parking lane from `edge` inward - as deep as parking_depth_m says - its inner edge
@@ -875,10 +998,14 @@ class _Reader:
         return edge - inside
 
     def parking_depth(self, tags: dict, side: str, stations: Stations) -> np.ndarray:
-        """`side`'s parking as deep as parking_depth_m says, at every station, eased."""
-        depth = parking_depth_m(tags, side)
-        return (self.along(depth, lambda t: parking_depth_m(t, side), stations) if depth
-                else self.eased(tags, f"parking:{side}:width", "parking", stations))
+        """`side`'s parking as deep as parking_depth_m says, at every station, eased into a
+        neighbour's only where that neighbour parks the same way (orientation); otherwise it steps."""
+        def theirs(t: dict) -> float | None:
+            if kerb_section(t, side).parking_m > 0 and _orientation(t, side) == _orientation(tags, side):
+                return parking_depth_m(t, side) or width_or_default(t, f"parking:{side}:width", "parking")[0]
+            return None
+        own = parking_depth_m(tags, side) or self.width(tags, f"parking:{side}:width", "parking")
+        return self.along(own, theirs, stations)
 
     def lane_lines(self, tags: dict, stations: Stations, lanes: int, backward: int,
                    bounds: dict[int, np.ndarray]) -> None:
@@ -913,7 +1040,7 @@ class _Reader:
         along = rides_along(tags, side)
         line = stations.line(centre)
         self.bike_lanes.append({
-            "street": tags.get("name"), "id": self._way["id"], "values": ("bike lane", own == "no"),
+            "street": street_of(tags), "id": self._way["id"], "values": ("bike lane", own == "no"),
             "first": nodes[0] if along else nodes[-1], "last": nodes[-1] if along else nodes[0],
             "centres": [line if along else line[::-1]], "widths": [width_m]})
 
@@ -945,7 +1072,7 @@ class _Reader:
             order = here[::-1] if against else here
             centres = [stations.line((bounds[i] + bounds[i + 1]) / 2) for i in order]
             self.turns.append({
-                "street": tags.get("name"), "id": self._way["id"], "values": tuple(values),
+                "street": street_of(tags), "id": self._way["id"], "values": tuple(values),
                 "first": nodes[-1] if against else nodes[0], "last": nodes[0] if against else nodes[-1],
                 "centres": [c[::-1] if against else c for c in centres],
                 "widths": [float(np.min(bounds[i] - bounds[i + 1])) for i in order]})
@@ -965,7 +1092,7 @@ class _Reader:
         oneway = tags.get("oneway")
         ahead = -1 if oneway == "-1" or (oneway != "yes" and side == "left") else 1
         direction = sided(tags, "parking", side, ":direction") or "head_in"
-        self.parking.append({"street": tags.get("name"), "id": self._way["id"], "values": side, "first": nodes[0],
+        self.parking.append({"street": street_of(tags), "id": self._way["id"], "values": side, "first": nodes[0],
                              "last": nodes[-1], "capacity": _int(tags.get(f"parking:{side}:capacity")),
                              "orientation": _orientation(tags, side),
                              "lean": ahead * (1 if direction == "head_in" else -1),
@@ -1165,7 +1292,7 @@ class _Reader:
         # (on_carriageway).
         half = self.width(tags, "width", "cycleway") / 2
         dotted = tags.get("crossing:markings") == "dashes"
-        self.bikeway.append(line.buffer(half, cap_style="flat"))
+        self.bike_crossings.append(line.buffer(half, cap_style="flat"))
         if tags.get("surface:colour") == "green":
             self.out["cycle_crossing_surface_polygons"] += (_skip_bars(line, half) if dotted
                                                             else _strip(line, half))
@@ -1203,7 +1330,7 @@ class _Reader:
         06 - through, for a two-way bikeway), both pointing along its length into the bikeway: the
         way the nearest of the track's green outside it lies. Drawn after the roads."""
         self.turn_boxes.append(box)
-        self.bikeway.append(box)
+        self.bike_crossings.append(box)
         self.out["turn_box_surface_polygons"] += _rings(box)
         self.out["turn_box_edge_lines"] += line_parts(box.exterior)
         long, width = _axes(box)
@@ -1240,9 +1367,10 @@ class _Reader:
         # Painted on the road it crosses - the one it shares a node with - and nowhere else, so
         # at a junction its lines stop at that road's edge rather than running on into the next.
         on = {road_id for node in way.get("node_ids") or [] for road_id, _i in self.drawn_at(node)}
-        crossed = [polygon for road_id in self.road_surfaces if road_id in on
-                   for polygon in self.road_surfaces[road_id]
-                   + self.areas.get(self.graph.ways[road_id]["tags"].get("name"), [])]
+        roads = [road_id for road_id in self.road_surfaces if road_id in on]
+        crossed = [polygon for road_id in roads for polygon in self.road_surfaces[road_id]]
+        crossed += [own for road_id in roads
+                    if (own := self.own_surface(street_of(self.graph.ways[road_id]["tags"]))) is not None]
         road = unary_union(crossed) if crossed else self.carriageway()
         # Solid paint - a curb extension - is laid over the crossing: none of it is painted there.
         road = road.difference(self.solid())
@@ -1280,12 +1408,23 @@ class _Reader:
         self.out["surveyed_crossings"].append({"bars": bars, **({"lines": edges} if markings == "ladder" else {})})
 
     def own_surface(self, name: str | None) -> BaseGeometry | None:
-        """A named street's own `area:highway` polygons, as one shape - not the junctions'."""
+        """A street's own `area:highway` polygons (street_of), as one shape - not the junctions', which
+        have no street."""
         if name is None or name not in self.areas:
             return None
         if name not in self._own:
             self._own[name] = unary_union(self.areas[name])
         return self._own[name]
+
+    @property
+    def bikeway(self) -> list[Polygon]:
+        """Every bikeway piece: its lanes and buffers along streets, and its crossings and boxes."""
+        return [strip for strip, _track, _crossed in self.bike_along] + self.bike_crossings
+
+    def tracks(self, crossed: bool = True) -> list[Polygon]:
+        """Every track's lane and buffer along a street (`cycleway=track`): no car drives along it.
+        Without `crossed`, only where no car crosses it either - not where it is dotted for that."""
+        return [strip for strip, track, dotted in self.bike_along if track and (crossed or not dotted)]
 
     def carriageway(self) -> BaseGeometry:
         """The drawn street surface, as one shape. Built once, after the roads."""
@@ -1301,7 +1440,7 @@ class _Reader:
         a side street's mouth (is_street: a driveway or alley mapped as `highway=service` cuts
         nothing - the street's lines run on past it). Not a piece tagged as carried across the conflict
         (`cycleway:<side>:crossing:markings=dashes`), whose dotted lines are drawn there on purpose.
-        Another way of the same street is not another street."""
+        Another way of the same street (its name, else its ref: _street_of) is not another street."""
         surfaces = [(way_id, polygon) for way_id, polygons in self.road_surfaces.items()
                     if way_id in self.graph.streets for polygon in polygons]
         if not surfaces:
@@ -1319,7 +1458,7 @@ class _Reader:
                         continue
                     others = [surfaces[k][1] for k in tree.query(shape)
                               if surfaces[k][0] != way_id
-                              and (street is None or self.graph.ways[surfaces[k][0]]["tags"].get("name") != street)]
+                              and (street is None or street_of(self.graph.ways[surfaces[k][0]]["tags"]) != street)]
                     if not others:
                         continue
                     left = shape.difference(unary_union(others))
@@ -1336,6 +1475,8 @@ class _Reader:
         under its bars, the bikeway's green and lines stopping either side. No line under solid
         paint (a curb extension), which is laid over it."""
         road = self.carriageway().difference(unary_union(self.crosswalk_bands))
+        if self.aprons:
+            road = road.difference(unary_union(self.aprons))      # no paint on a truck apron
         shapely.prepare(road)
         # A flush median (`colour=yellow` restriction area) is outlined by its own yellow lines
         # (MUTCD 3B.24, as cited), which carry the centre line past it: no centre line across it.
@@ -1344,6 +1485,30 @@ class _Reader:
             self.out["bike_lane_contraflow_lines"] = [
                 part for line in self.out["bike_lane_contraflow_lines"] if len(line) >= 2
                 for part in line_parts(LineString(line).difference(median))]
+        # The centre and lane lines end at the stop bar of the lanes beside them: a line between two
+        # lanes ends at the bar nearer the junction (one lying in a bar's ahead and another's behind
+        # is not cut). Edge lines run on.
+        if self.held:
+            furthest = defaultdict(float)
+            for h in self.held:
+                furthest[h.junction] = max(furthest[h.junction], h.reach)
+            # (ahead grown by a seam: a line reaching the junction is float noise short of it)
+            ahead = unary_union([_swept(h.edge, h.toward * h.reach).buffer(SEAM_M) for h in self.held])
+            # a bar's behind runs back to the furthest bar at its junction, however the way is split
+            behind = unary_union([_swept(h.edge, -h.toward * (furthest[h.junction] - h.reach + STOP_BAR_M))
+                                  for h in self.held])
+            stopped = ahead.difference(behind)
+            for key in ("bike_lane_contraflow_lines", "lane_lines"):
+                kept = []
+                for line in self.out[key]:
+                    if len(line) < 2:
+                        continue
+                    geometry = LineString(line)
+                    rest = geometry.difference(stopped)
+                    if rest.length < geometry.length - SEAM_M:
+                        self.stats["centre and lane lines ended at a stop bar (lines)"] += 1
+                    kept += line_parts(rest)
+                self.out[key] = kept
         # Inside a turn box, nothing but the box's own line, symbol and arrow: the lines along
         # its sides stay (a hair inside them is cut), the track's divider stops at it. Under solid
         # paint, none: it is laid over them, its own outline staying likewise.
@@ -1361,12 +1526,113 @@ class _Reader:
         self.out["props"] = [prop for prop in self.out["props"] if prop["type"] != "bollard"
                              or road.contains(Point(prop["position_m"]))]
 
-    def stripe_centre(self, tags: dict, line: LineString) -> None:
-        both = tags.get("overtaking")
-        forward = tags.get("overtaking:forward", both)
-        backward = tags.get("overtaking:backward", both)
+    def stripe_centres(self) -> None:
+        """Every centre line, drawn once all are read. A piece's end that the centre line of the
+        piece carrying on from it (StreetGraph.onward) does not meet - beside a turn lane it is laid
+        off the way - shifts straight to it over the taper for the shift at its speed (taper_rate;
+        MUTCD 2009 3B.10 01): the piece with fewer lanes to the other's, equal ones each midway. At a junction,
+        only where the more-lanes piece's extra lane begins (_taper_end). A centre line meeting a flush
+        median ends at its tip, cut where the way passes it and shifted straight on to it over the taper
+        for the shift (MUTCD 2009 3B.24 01: the median's outline carries it past) (_into_medians). Then an
+        untagged one is solid double yellow within one taper length
+        (taper_rate, of the median's width) of a yellow flush median, dashed elsewhere (MUTCD 2009
+        3B.10 07, 3B.24 01). Each piece's paint is recorded (paint_of), so off_other_streets cuts it."""
+        key = "bike_lane_contraflow_lines"
+        original = {owner[0]: line for owner, _tags, line in self.centres}
+        tags_of = {owner[0]: tags for owner, tags, _line in self.centres}
+        medians = self.hatched_coloured.get("yellow", [])
+        for (way_id, street, carried), tags, centre in self.centres:
+            line = centre
+            for end in (0, -1):
+                line = self._taper_end(way_id, end, tags, line, original, tags_of)
+            parts = self._into_medians(line, medians, tags) if medians else [line]
+            first = len(self.out[key])
+            forward, backward = _overtaking(tags)
+            if forward is None and backward is None:
+                # the median's short side is its width (W in metres; L = W / taper_rate, in metres)
+                zone = unary_union([poly.buffer(_short_side(poly) / taper_rate(tags)) for poly in medians])
+                for part in parts:
+                    for solid in line_parts(part.intersection(zone)):
+                        self.stats["centre line: untagged, no passing on a flush median's approach (pieces)"] += 1
+                        self._stripe("no", "no", LineString(solid))
+                    self.out[key] += _dashes(part.difference(zone))
+            else:
+                for part in parts:
+                    self._stripe(forward, backward, part)
+            self.paint_of.append((way_id, street, {key: (first, len(self.out[key]))}, carried))
+        self.centres = []
+
+    def _into_medians(self, line: LineString, medians: list[Polygon], tags: dict) -> list[LineString]:
+        """`line` in the parts off the yellow flush `medians`, each end that meets one pulled to its
+        tip (_pull_end); parts shorter than SEAM_M are dropped."""
+        parts = [LineString(part) for part in line_parts(line.difference(unary_union(medians)))]
+        pulled = [self._pull_end(self._pull_end(part, medians, tags, True), medians, tags, False)
+                  for part in parts]
+        return [part for part in pulled if part.length >= SEAM_M]
+
+    def _pull_end(self, part: LineString, medians: list[Polygon], tags: dict, first: bool) -> LineString:
+        """`part` with its first (or last) end, if it meets a median, run into that median's nearest
+        tip: the way is cut where it passes the tip, and the line shifts straight on to the tip over
+        the taper for the shift (taper_rate)."""
+        end = Point(part.coords[0] if first else part.coords[-1])
+        near = min(medians, key=lambda median: median.distance(end))
+        if near.distance(end) > SEAM_M:
+            return part
+        tip = min(_tips(near), key=part.distance)     # the tip the way passes, not the one beyond it
+        self.stats["centre lines run into a flush median's tip (ends)"] += 1
+        s = part.project(tip)
+        reach = part.interpolate(s).distance(tip) / taper_rate(tags)
+        if first:
+            length = min(reach, part.length - s)
+            if s + length >= part.length:
+                return LineString([tip, part.coords[-1]])
+            return LineString([tip, *substring(part, s + length, part.length).coords])
+        length = min(reach, s)
+        if s - length <= 0:
+            return LineString([part.coords[0], tip])
+        return LineString([*substring(part, 0, s - length).coords, tip])
+
+    def _taper_end(self, way_id: int, end: int, tags: dict, line: LineString,
+                   original: dict[int, LineString], tags_of: dict[int, dict]) -> LineString:
+        """`line` with its `end` (0 or -1) shifted straight to the onward piece's centre line over
+        the taper, unless the pieces already meet or this piece has more lanes - and at a junction,
+        unless the onward piece has more and its extra lane begins there: the traffic entering it
+        there has more lanes in it than it had here (a turn bay opening at a side street), not a
+        lane ending, turning there."""
+        on = self.graph.onward(way_id, end)
+        if on is None or on[0] not in original:
+            return line
+        other, other_end = on
+        here = Point(original[way_id].coords[end])
+        there = Point(original[other].coords[other_end])
+        if here.distance(there) <= SEAM_M or lane_count(tags) > lane_count(tags_of[other]):
+            return line
+        if self.graph.ways[way_id]["node_ids"][end] in self.graph.junctions and not (
+                lane_count(tags) < lane_count(tags_of[other])
+                and _lanes_toward(tags_of[other], other_end == 0) > _lanes_toward(tags, end == -1)):
+            return line
+        if lane_count(tags) < lane_count(tags_of[other]):
+            meet = there
+        else:
+            meet = Point((here.x + there.x) / 2, (here.y + there.y) / 2)
+        length = min(here.distance(meet) / taper_rate(tags), line.length)
+        self.stats["centre lines tapered to the next piece's (ends)"] += 1
+        if length == line.length:
+            return LineString([meet, line.coords[-1 if end == 0 else 0]])
+        if end == 0:
+            return LineString([meet, *substring(line, length, line.length).coords])
+        return LineString([*substring(line, 0, line.length - length).coords, meet])
+
+    def stripe_centre(self, tags: dict, line: LineString, owner: tuple[int, str | None, bool]) -> None:
+        """The centre line along `line`, as `tags` overtaking has it: deferred to stripe_centres,
+        with `owner` (way, street, carried) its paint_of record."""
+        forward, backward = _overtaking(tags)
         untagged = forward is None and backward is None
         self.stats["centre line: overtaking " + ("not tagged" if untagged else "from OSM") + " (pieces)"] += 1
+        self.centres.append((owner, tags, line))
+
+    def _stripe(self, forward: str | None, backward: str | None, line: LineString) -> None:
+        """The centre line along `line`, each direction's stripe solid where its overtaking is `no`."""
         if "no" not in (forward, backward):
             self.out["bike_lane_contraflow_lines"] += _dashes(line)
             return
@@ -1377,11 +1643,156 @@ class _Reader:
                                                       else _dashes(stripe))
 
     def stop_line(self, way: dict) -> None:
+        """A `road_marking=stop_line` bar: across the lanes it covers of its approach, on the laid
+        way it crosses at its mapped station; as mapped where no laid way is under it."""
         line = self.frame.line(way["coords_wgs84"])
-        if line is not None:
-            bar = line.buffer(STOP_BAR_M / 2, cap_style="flat").intersection(self.carriageway()).difference(self.solid())
-            self.stop_bars.append(bar)
-            self.out["surveyed_crossings"].append({"bars": _rings(bar)})
+        if line is None:
+            return
+        found = self._road_under(line)
+        if found is None:
+            self.stats["stop bars on no laid way: drawn as mapped"] += 1
+            bar = line.buffer(STOP_BAR_M / 2, cap_style="flat")
+        else:
+            self.stats["stop bars across their lanes"] += 1
+            bar = self._bar_across(*found, line)
+        bar = bar.intersection(self.carriageway()).difference(self.solid())
+        self.stop_bars.append(bar)
+        self.out["surveyed_crossings"].append({"bars": _rings(bar)})
+
+    def _road_under(self, bar: LineString) -> tuple[int, float] | None:
+        """The laid way under the bar's middle, and its station there: of several, the one most
+        nearly square to the bar."""
+        middle = bar.interpolate(bar.length / 2)
+        bar_dir = tangent(bar, bar.length / 2)
+        best = None
+        for way, surfaces in self.road_surfaces.items():
+            if way not in self.lane_bounds or not any(p.contains(middle) for p in surfaces):
+                continue
+            road = self.graph.lines[way]
+            s = road.project(middle)
+            square = abs(float(np.dot(tangent(road, s), bar_dir)))
+            if best is None or square < best[0]:
+                best = (square, way, s)
+        return None if best is None else best[1:]
+
+    def _lanes_at(self, way: int, s: float) -> tuple[list[float], np.ndarray, np.ndarray, np.ndarray]:
+        """The lane edges' signed offsets across `way` at station `s` (left positive, lanes counted
+        left to right), its centre point there, and its unit tangent and left normal."""
+        road = self.graph.lines[way]
+        stations = self.edges[way][0]
+        bounds = [float(np.interp(s, stations.s, arr)) for arr in self.lane_bounds[way]]
+        centre, t = np.asarray(road.interpolate(s).coords[0]), tangent(road, s)
+        return bounds, centre, t, np.array([-t[1], t[0]])
+
+    def _across(self, way: int, s: float, bar: LineString) -> _Across:
+        """The lanes across `way` at station `s` that `bar` is traced over (_lanes_at), and the bar's
+        two end offsets, lo to hi."""
+        bounds, centre, t, nrm = self._lanes_at(way, s)
+        ends = [float(np.dot(np.asarray(end) - centre, nrm)) for end in (bar.coords[0], bar.coords[-1])]
+        return _Across(bounds, centre, t, nrm, min(ends), max(ends))
+
+    def _bar_across(self, way: int, s: float, bar: LineString) -> Polygon:
+        """The bar across the lanes of its approach on `way` at station `s` that it covers: square to
+        the way, lane edge to lane edge. The approach is the traffic heading for the junction nearest
+        `s` in space (the nearer end of the way, with no junctions in the graph); a lane is covered
+        where its middle lies within the bar's offsets, else the nearest. Its hold (Held) is
+        recorded in self.held, for on_carriageway to end the lines of its lanes at."""
+        road, tags = self.graph.lines[way], self.graph.ways[way]["tags"]
+        across = self._across(way, s, bar)
+        b, n, centre, t, nrm = across.bounds, len(across.bounds) - 1, across.centre, across.tangent, across.normal
+        reach = min(s, road.length - s)
+        near_node = None
+        if self.graph.junctions:
+            near_node = min(self.graph.junctions,
+                            key=lambda node: float(np.linalg.norm(self.graph.node_xy[node] - centre)))
+            near = self.graph.node_xy[near_node]
+            forward = float(np.dot(near - centre, t)) > 0
+            reach = abs(float(np.dot(near - centre, t)))
+        else:
+            forward = min([0.0, road.length], key=lambda x: abs(x - s)) > s
+        covered = _covered(across, _approach_lanes(tags, n, forward) or list(range(n)))
+        half = t * STOP_BAR_M / 2
+        a, z = b[min(covered)], b[max(covered) + 1]
+        toward = t if forward else -t
+        pad = CENTRE_PAIR_OFFSET_M + LINE_M
+        span_lo, span_hi = min(a, z) - pad, max(a, z) + pad
+        self.held.append(Held(near_node, reach, LineString([centre + nrm * span_lo, centre + nrm * span_hi]), toward))
+        return Polygon([centre - half + nrm * a, centre + half + nrm * a,
+                        centre + half + nrm * z, centre - half + nrm * z])
+
+    def _speed_bars_at(self, way: int, s: float, lanes: list[int]) -> int:
+        """Optical speed bars (MUTCD 2009 3B.22) on each of `lanes` of `way` at station `s`: two to a
+        lane, each from one of the lane's edges speed_bar.length across it inward, speed_bar.width
+        along the way. Rings in speed_reduction_polygons; returns the bars drawn."""
+        bounds, centre, t, nrm = self._lanes_at(way, s)
+        length, width = si("speed_bar.length"), si("speed_bar.width")
+        along = t * width / 2
+        for j in lanes:
+            edges = (bounds[j], bounds[j + 1])
+            middle = sum(edges) / 2
+            for edge in edges:
+                near = centre + nrm * edge
+                far = centre + nrm * (edge + math.copysign(length, middle - edge))
+                ring = [near - along, near + along, far + along, far - along]
+                self.out["speed_reduction_polygons"].append([*(p.tolist() for p in ring), ring[0].tolist()])
+        return 2 * len(lanes)
+
+    def _drop(self, way: int, end: int) -> float | None:
+        """Where the stretch of `way` that ends at its `end` (0 or -1) reaches a drop in `maxspeed`: walking
+        out along the pieces that carry on (StreetGraph.onward), through marked pieces at the same posted
+        speed (their lengths returned) and then unmarked ones at that speed, to the first unmarked piece
+        posted lower (above 0). Returns the marked length walked past, else None."""
+        mph = _mph(self.graph.ways[way]["tags"].get("maxspeed"))
+        walked, piece, out, seen, marked_run = 0.0, way, end, {way}, True
+        while True:
+            on = self.graph.onward(piece, out)
+            if on is None or on[0] in seen:
+                return None
+            nxt, entry = on
+            seen.add(nxt)
+            tags = self.graph.ways[nxt]["tags"]
+            posted = _mph(tags.get("maxspeed"))
+            marked = tags.get("traffic_calming") == "markings"
+            if posted == mph and (marked_run or not marked):
+                if marked:
+                    walked += self.graph.lines[nxt].length
+                else:
+                    marked_run = False
+                piece, out = nxt, (-1 if entry == 0 else 0)
+                continue
+            drop = not marked and 0 < posted < mph
+            return walked if drop else None
+
+    def speed_bars_all(self) -> None:
+        """Optical speed bars (MUTCD 2009 3B.22) on each road way tagged `traffic_calming=markings` that
+        ends at a speed drop (_drop) - and on no other end: two to each lane heading for the drop, at
+        speed_bar_offsets for its posted speed, from the drop back along the way as far as it runs.
+        A marked way with no drop at either end is counted and not drawn. Each way's bars are its
+        paint (paint_of), so off_other_streets cuts any on another street's surface."""
+        for way in self.lane_bounds:
+            tags = self.graph.ways[way]["tags"]
+            if tags.get("traffic_calming") != "markings":
+                continue
+            found = []
+            for end in (0, -1):
+                walked = self._drop(way, end)
+                if walked is not None:
+                    found.append((end, walked))
+            if len(found) != 1:
+                self.stats["traffic_calming=markings at no speed drop: not drawn (ways)"] += 1
+                continue
+            (end, walked), = found
+            length = self.graph.lines[way].length
+            lanes = _approach_lanes(tags, len(self.lane_bounds[way]) - 1, forward=(end == -1))
+            bars, first = 0, len(self.out["speed_reduction_polygons"])
+            for d in speed_bar_offsets(_mph(tags.get("maxspeed"))):
+                x = d - walked                          # back from this way's end `end`; half-open,
+                if 0 <= x < length:                     # so a bar on a joint is drawn once
+                    bars += self._speed_bars_at(way, x if end == 0 else length - x, lanes)
+            self.paint_of.append((way, street_of(tags),
+                                  {"speed_reduction_polygons": (first, len(self.out["speed_reduction_polygons"]))},
+                                  False))
+            self.stats["speed bars drawn"] += bars
 
     def restriction(self, way: dict) -> None:
         """A `road_marking=restriction` area, hatched in its `colour` - one of HATCH_COLOURS, else
@@ -1485,6 +1896,15 @@ class _Reader:
         if height is None:
             height = KERB_HEIGHT_M.get(tags.get("kerb", "raised"), KERB_HEIGHT_M["raised"])
         self.out["kerbs"].append({"coords": line_parts(line)[0], "height_m": height})
+
+    def apron(self, way: dict) -> None:
+        """An `area:highway=apron` area: a truck apron's surface - concrete, its top kerb.apron above the
+        road, no paint on it. Its outline is cut out of the paint (on_carriageway)."""
+        line = self.frame.line(way["coords_wgs84"])
+        if line is not None and len(line.coords) >= 4:
+            apron = Polygon(line.coords).buffer(0)
+            self.aprons.append(apron)
+            self.out["truck_aprons"] += _rings(apron)
 
     def paved(self, way: dict, closed: bool) -> None:
         line = self.frame.line(way["coords_wgs84"])
@@ -1742,6 +2162,51 @@ def has_centre_line(tags: dict) -> bool:
             or any(key == "overtaking" or key.startswith("overtaking:") for key in tags))
 
 
+class _Across(NamedTuple):
+    """The lanes across a way at a station, for a bar traced over them (Reader._across): `bounds`, each
+    lane edge's signed offset (left positive), lanes counted left to right; `centre`, the way's point
+    there; `tangent` and `normal` (left), its unit directions; `lo` and `hi`, the bar's end offsets."""
+    bounds: list[float]
+    centre: np.ndarray
+    tangent: np.ndarray
+    normal: np.ndarray
+    lo: float
+    hi: float
+
+
+def _covered(across: _Across, lanes: list[int]) -> list[int]:
+    """Of `lanes`, those a bar from `across.lo` to `across.hi` covers: every lane whose middle lies
+    within it, else the one whose middle lies nearest the bar's."""
+    mid = {j: (across.bounds[j] + across.bounds[j + 1]) / 2 for j in lanes}
+    return [j for j in lanes if across.lo <= mid[j] <= across.hi] or [
+        min(lanes, key=lambda j: abs(mid[j] - (across.lo + across.hi) / 2))]
+
+
+class Held(NamedTuple):
+    """A laid stop bar's hold on the lines beside its lanes (Reader.on_carriageway): `edge`, across
+    its lanes (padded) at its station; `toward`, the unit vector to its junction; `reach`, how far
+    that junction is along the way; `junction`, its node (None with no junctions in the graph)."""
+    junction: int | None
+    reach: float
+    edge: LineString
+    toward: np.ndarray
+
+
+def _swept(edge: LineString, v: np.ndarray) -> Polygon:
+    """The rectangle `edge` sweeps moved by `v`."""
+    ends = np.asarray(edge.coords)
+    return Polygon([*ends, *(ends[::-1] + v)])
+
+
+def _approach_lanes(tags: dict, n: int, forward: bool) -> list[int]:
+    """The lanes of an n-lane way that carry traffic one way: all of a oneway's, else its forward or
+    backward lanes as `backward_lanes` splits them."""
+    if is_oneway(tags):
+        return list(range(n))
+    backward = backward_lanes(tags, n)
+    return list(range(backward, n)) if forward else list(range(backward))
+
+
 def lane_count(tags: dict) -> int:
     """A way's travel lanes: its `lanes`, else one on a oneway and two on a two-way way."""
     return _int(tags.get("lanes")) or (1 if is_oneway(tags) else 2)
@@ -1755,7 +2220,7 @@ def carriageway_width_m(tags: dict) -> tuple[float, str]:
     if tags.get("highway") == "service":
         return DEFAULT_WIDTHS_M["service"], "DEFAULTED (service)"
     lanes = lane_count(tags)
-    # Everything the way's tags put on its carriageway, each as wide as _Reader.kerbside lays it:
+    # Everything the way's tags put on its carriageway, each as wide as Reader.kerbside lays it:
     # `width` includes lane parking and never street-side parking (wiki Street_parking).
     section = lanes * DEFAULT_WIDTHS_M["lane"]
     for side in ("left", "right"):
@@ -1778,6 +2243,13 @@ def has_lane_lines(tags: dict) -> bool:
         return lanes >= 2
     backward = backward_lanes(tags, lanes)
     return max(backward, lanes - backward) >= 2
+
+
+def _lanes_toward(tags: dict, forward: bool) -> int:
+    """How many of a two-way way's lanes run its way (`forward`), or against it."""
+    lanes = lane_count(tags)
+    backward = backward_lanes(tags, lanes)
+    return lanes - backward if forward else backward
 
 
 def backward_lanes(tags: dict, lanes: int) -> int:
@@ -1881,9 +2353,20 @@ class KerbSection(NamedTuple):
     shoulder_m: float
     cycleway_at_kerb: bool
 
+    @property
+    def inside_m(self) -> float:
+        """From the kerb in to the travel lane: all of it."""
+        return self.cycleway_m + self.parking_m + self.shoulder_m
+
+    @property
+    def cycleway_from_m(self) -> float:
+        """From the kerb in to the cycle lane: past the shoulder, and the parking where the lane
+        is outside it - kerbside's order."""
+        return self.shoulder_m + (0.0 if self.cycleway_at_kerb else self.parking_m)
+
 
 def kerb_section(tags: dict, side: str) -> KerbSection:
-    """`side`'s section as `_Reader.kerbside` lays it, from the same lookups and defaults:
+    """`side`'s section as `Reader.kerbside` lays it, from the same lookups and defaults:
     DEFAULT_WIDTHS_M where a width is not tagged, parking_depth_m for the parking lane, and the
     cycle lane at the kerb unless parking_at_the_kerb puts the parking there."""
     cycle = has_cycleway(tags, side)
@@ -1891,8 +2374,8 @@ def kerb_section(tags: dict, side: str) -> KerbSection:
         width_or_default(tags, f"cycleway:{side}:width", "cycleway")[0]
         + (width_m(tags.get(f"cycleway:{side}:buffer")) or 0.0) if cycle else 0.0,
         parking_depth_m(tags, side) or DEFAULT_WIDTHS_M["parking"] if sided(tags, "parking", side) == "lane" else 0.0,
-        width_or_default(tags, f"shoulder:{side}:width", "shoulder")[0]
-        if sided(tags, "shoulder", side) == "yes" else 0.0,
+        (DEFAULT_WIDTHS_M["shoulder"] if (w := shoulder_width(tags, side)) is None else w)
+        if shoulder(tags, side) == "yes" else 0.0,
         cycle and not parking_at_the_kerb(tags, side))
 
 
@@ -1984,7 +2467,7 @@ def _axes(area: BaseGeometry) -> tuple[np.ndarray, float]:
 
 
 def _long_axis(area: BaseGeometry) -> tuple[LineString, BaseGeometry, float]:
-    """What a hatched area struck along its own long axis is struck along (_Reader.strokes): that
+    """What a hatched area struck along its own long axis is struck along (Reader.strokes): that
     axis through its centroid, as long either way as the area, the area, and that length."""
     long, _short = _axes(area)
     middle = np.asarray(area.centroid.coords[0])
@@ -1998,6 +2481,28 @@ def _bollard(xy) -> dict:
 def _polygons(geometry: BaseGeometry) -> list[Polygon]:
     return [part for part in getattr(geometry, "geoms", [geometry])
             if isinstance(part, Polygon) and not part.is_empty]
+
+
+def _short_side(poly: Polygon) -> float:
+    """The width of a polygon: the short side of its minimum rotated rectangle."""
+    rect = np.asarray(poly.minimum_rotated_rectangle.exterior.coords)
+    return float(np.hypot(*np.diff(rect, axis=0).T).min())
+
+
+def _tips(poly: Polygon) -> list[Point]:
+    """A polygon's two tips along its long axis (the longer side of its minimum rotated rectangle):
+    at each extreme, the mean of the outline's vertices within its width of it - a pointed end is
+    its vertex, a square end the middle of it. The width, not SEAM_M, because the rectangle's axis
+    may tilt a square end's corners apart by more than SEAM_M."""
+    rect = np.asarray(poly.minimum_rotated_rectangle.exterior.coords)
+    sides = np.diff(rect, axis=0)
+    axis = sides[0] if np.hypot(*sides[0]) >= np.hypot(*sides[1]) else sides[1]
+    axis = axis / np.hypot(*axis)
+    ring = np.asarray(poly.exterior.coords)[:-1]           # without the ring's closing repeat
+    along = ring @ axis
+    width = _short_side(poly)
+    return [Point(*ring[np.abs(along - extreme) <= width].mean(axis=0))
+            for extreme in (along.min(), along.max())]
 
 
 def _dashes(geometry: BaseGeometry, dash_m: float = DASH_M,
@@ -2091,6 +2596,24 @@ def bike_lane_marking(arrow: bool = True) -> list[Polygon]:
     return parts
 
 
+def speed_bar_offsets(mph: float) -> list[float]:
+    """Where each optical speed bar lies, in metres back from the drop in the speed limit (MUTCD 2009
+    3B.22; FHWA-HRT-14-020's headways): the upstream headway repeated, then the transition headways
+    stepping down to the downstream one, then the downstream headway repeated, each in seconds at
+    `mph` a gap rounded up to speed_bar.rounding feet. The first offset is 0, at the drop itself."""
+    upstream, downstream = si("speed_bar.upstream_headway"), si("speed_bar.downstream_headway")
+    step, rounding = si("speed_bar.headway_step"), in_unit("speed_bar.rounding", "ft")
+    transition, headway = [], round(upstream - step, 6)
+    while headway > downstream:
+        transition.append(headway)
+        headway = round(headway - step, 6)
+    count = round(si("speed_bar.set_bars"))
+    headways = [upstream] * (count - 1) + transition + [downstream] * count
+    feet_per_s = mph * 5280 / 3600
+    gaps = [math.ceil(feet_per_s * h / rounding - 1e-9) * rounding for h in headways]
+    return [offset * FT_TO_M for offset in itertools.accumulate([0.0, *reversed(gaps)])]
+
+
 def _mph(value: str | None) -> float:
     """A `maxspeed` in mph: "25 mph", or a bare number, which OSM reads as km/h. 0 where unknown."""
     if not value:
@@ -2106,6 +2629,12 @@ def taper_rate(tags: dict) -> float:
     below taper.speed_break, L = W*S above, at the street's `maxspeed` (else speed.default)."""
     mph = _mph(tags.get("maxspeed")) or si("speed.default")
     return si("taper.low_speed_divisor") / mph ** 2 if mph <= si("taper.speed_break") else 1.0 / mph
+
+
+def _overtaking(tags: dict) -> tuple[str | None, str | None]:
+    """A way's overtaking, forward and backward: `overtaking:forward|backward`, else `overtaking`."""
+    both = tags.get("overtaking")
+    return tags.get("overtaking:forward", both), tags.get("overtaking:backward", both)
 
 
 def ease(x: float | np.ndarray) -> float | np.ndarray:
@@ -2126,30 +2655,34 @@ def _int(value: str | None) -> int | None:
         return None
 
 
-def read(area: str, change: OsmChange | None = None) -> tuple[dict, _Reader]:
+def read(area: str, change: OsmChange | None = None) -> tuple[dict, Reader]:
     """`area`'s OSM layers with `change` applied, and the reader that has drawn them."""
     layers = osm_layers(area, change)
     frame = LocalFrame(SNAPSHOT_AREAS[area])
     areas: dict[str | None, list[Polygon]] = defaultdict(list)
     mouths: list[dict] = []
     boxes: list[Polygon] = []
+    aprons: list[dict] = []
     pavement: dict[str, list] = defaultdict(list)
     for way in layers.get("road_areas", []):
         line = frame.line(way["coords_wgs84"])
         if line is not None and len(line.coords) >= 4:
             polygons = _polygons(Polygon(line.coords).buffer(0))
             if way["tags"].get("cycleway") == "two_stage_box":
-                boxes += polygons          # paint on the street, drawn by _Reader.turn_box
+                boxes += polygons          # paint on the street, drawn by Reader.turn_box
+                continue
+            if way["tags"].get("area:highway") == "apron":
+                aprons.append(way)         # a truck apron, drawn by Reader.apron: not the street's
                 continue
             # A driveway's surface (`area:highway=service` + `service=driveway`) is paved ground
             # beside the street, not its carriageway.
             if way["tags"].get("area:highway") == "service" and way["tags"].get("service") == "driveway":
                 mouths += [_paving(ring, way["tags"]) for p in polygons for ring in _rings(p)]
                 continue
-            areas[way["tags"].get("name")].extend(polygons)
+            areas[street_of(way["tags"])].extend(polygons)
             pavement[_pavement_key(way["tags"])] += [
                 ring for p in polygons for ring in _rings(p)]
-    reader = _Reader(frame, dict(areas), StreetGraph(layers["roads"], frame))
+    reader = Reader(frame, dict(areas), StreetGraph(layers["roads"], frame))
     reader.out["paved_surfaces"] += mouths
     for key, rings in pavement.items():
         reader.out[key] += rings
@@ -2158,6 +2691,8 @@ def read(area: str, change: OsmChange | None = None) -> tuple[dict, _Reader]:
             reader.cycle_crossing(way)
         else:
             reader.road(way)
+    for way in aprons:
+        reader.apron(way)
     for box in boxes:
         reader.turn_box(box)
     for way in layers["sidewalks"] + [w for w in layers["roads"] if _footpath(w["tags"])]:
@@ -2167,10 +2702,12 @@ def read(area: str, change: OsmChange | None = None) -> tuple[dict, _Reader]:
             reader.trail(way)
     for way in layers["road_markings"]:
         reader.restriction(way)
+    reader.stripe_centres()
     for way in layers["crossings"]:
         reader.crossing(way)
     for way in layers["stop_lines"]:
         reader.stop_line(way)
+    reader.speed_bars_all()
     for way in layers["kerbs"]:
         reader.kerb(way)
         reader.tactile(way, layers["crossings"])

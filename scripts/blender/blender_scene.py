@@ -51,7 +51,7 @@ KERB_M = ROAD_M + si("kerb.raised")                     # a sidewalk's top: a ra
 CLEARANCE_M = si("render.marking_clearance")
 PAINT_Z = si("render.existing_marking_height") + CLEARANCE_M
 PAINT_M = si("render.paint_height")
-LEVEL_M = {"road": ROAD_M, "kerb": KERB_M}
+LEVEL_M = {"road": ROAD_M, "kerb": KERB_M, "apron": ROAD_M + si("kerb.apron")}
 KERB_WIDTH_M = si("kerb.top_width")
 UV_TILE_M = 2.0
 
